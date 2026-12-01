@@ -83,7 +83,7 @@ For an upgrade, run `sudo ./install`; the existing configuration, key, and
 activation state are preserved.
 
 Installing a configuration with `active=false` deactivates the addon: the
-installer disables and stops the acquisition, recovery, and reconciliation
+installer disables and stops the acquisition, watchdog, recovery, and reconciliation
 units, and the acquisition client refuses to start while the configuration is
 inactive.
 

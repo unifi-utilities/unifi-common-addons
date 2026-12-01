@@ -29,6 +29,37 @@ def _config(tmp_path):
     }
 
 
+def test_inactive_install_stops_all_managed_units(tmp_path):
+    spec = importlib.util.spec_from_loader("addon_installer", SourceFileLoader("addon_installer", str(PROGRAM.parent / "install")))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    root = tmp_path / "addon"
+    root.mkdir()
+    (root / "native-enabled").touch()
+    config = _config(tmp_path)
+    config.update(active=False, api_key_path=str(root / "integration-api.key"))
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(config))
+    key = tmp_path / "api-key"
+    key.write_text("fixture-key")
+    commands = []
+
+    def run(args, **kwargs):
+        commands.append(args)
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    instance = module.Installer(
+        PROGRAM.parent, root=root, run=run, geteuid=lambda: 0,
+        which=lambda name: "/usr/bin/" + name,
+        systemd_dir=tmp_path / "systemd", tmpfiles_dir=tmp_path / "tmpfiles",
+        on_boot_dir=tmp_path / "on_boot.d",
+    )
+    assert instance.install(path, key, activate=False) == "installed but inactive"
+    stopped = next(args for args in commands if args[:3] == ["systemctl", "disable", "--now"])
+    assert set(stopped[3:]) == {path.name for path in (PROGRAM.parent / "systemd").iterdir()}
+    assert not (root / "native-enabled").exists()
+
+
 @pytest.fixture
 def watchdog(reconciler, tmp_path):
     config = _config(tmp_path)

@@ -250,9 +250,13 @@ class Installer:
                 "systemctl",
                 "disable",
                 "--now",
+                "att-ipv6-watchdog.timer",
                 "att-ipv6-reconcile.timer",
                 "att-ipv6-reconcile.path",
                 "att-ipv6-recover.path",
+                "att-ipv6-watchdog.service",
+                "att-ipv6-reconcile.service",
+                "att-ipv6-recover.service",
                 "att-ipv6-acquire.service",
             ]
         )
