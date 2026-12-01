@@ -46,6 +46,10 @@ class AcquisitionContractChanged(ReconcileError):
     """Raised when the running client used a different request contract."""
 
 
+class OperationBusy(ReconcileError):
+    """Another managed IPv6 operation owns the mutation lock."""
+
+
 def _require(condition: bool, message: str) -> None:
     if not condition:
         raise ReconcileError(message)
@@ -240,7 +244,7 @@ def operation_lock(config: dict[str, Any]):
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
-            raise ReconcileError("another IPv6 operation is in progress") from exc
+            raise OperationBusy("another IPv6 operation is in progress") from exc
         yield
 
 
@@ -1494,6 +1498,7 @@ class Watchdog:
         state["last_attempt_at"] = now
         state["next_attempt_at"] = now + (900 if state["attempts"] == 1 else 3600)
         self._save(config, state)  # Consume the budget before any mutation.
+        mutation_started = False
         try:
             with operation_lock(config):
                 try:
@@ -1504,6 +1509,7 @@ class Watchdog:
                     _require(not Path(config["acquisition_path"]).exists(), "invalid acquisition state")
                 else:
                     RecoveryManager._check_observation(config, observation)
+                mutation_started = True
                 self.observer.wan_guard(config)
                 if reason != "wan_unhealthy":
                     active = self.run(["systemctl", "is-active", "--quiet", "att-ipv6-acquire.service"],
@@ -1535,6 +1541,11 @@ class Watchdog:
                         RecoveryManager(self.config_path, run=self.run, now=self.now,
                                         managed_guard=self.managed_guard, free_guard=self.free_guard).process(force=True)
             state.update({"phase": "cooldown", "outcome": "repair_attempted"})
+        except OperationBusy as exc:
+            if not mutation_started:
+                state["attempts"] -= 1
+                state["next_attempt_at"] = now + 60
+            state.update({"phase": "busy", "outcome": str(exc)})
         except (ReconcileError, OSError, subprocess.SubprocessError) as exc:
             state.update({"phase": "cooldown", "outcome": str(exc)})
         return self._save(config, state)
@@ -1597,6 +1608,9 @@ def main(argv: list[str] | None = None) -> int:
         else:
             reconciler = Reconciler(args.config)
             result = reconciler.apply() if args.command == "apply" else reconciler.status()
+    except OperationBusy:
+        print(json.dumps({"changed": False, "status": "busy"}))
+        return 0
     except ReconcileError as exc:
         print(f"att_ipv6 error={exc}", file=sys.stderr)
         return 1

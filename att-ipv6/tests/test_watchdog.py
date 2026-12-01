@@ -201,3 +201,15 @@ def test_operations_cannot_overlap(watchdog, reconciler):
     with reconciler.operation_lock(config):
         with pytest.raises(reconciler.ReconcileError, match="in progress"):
             reconciler.RecoveryManager(path).process(force=True)
+
+
+def test_busy_reconciler_does_not_consume_watchdog_repair_budget(watchdog, reconciler):
+    guard, clock, _, commands, path = watchdog
+    config = reconciler.load_config(path)
+    guard.process()
+    clock[0] += 120
+    with reconciler.operation_lock(config):
+        result = guard.process()
+    assert result["phase"] == "busy"
+    assert result["attempts"] == 0
+    assert commands == []
