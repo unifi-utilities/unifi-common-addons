@@ -217,3 +217,15 @@ journalctl -u att-ipv6-watchdog.service
 
 Run `att-ipv6 watchdog` manually only when repair is intended; it can restart
 the acquisition client when the incident threshold and cooldown permit it.
+
+## Off-gateway tests
+
+From the addon directory, run:
+
+```sh
+sh tests/run.sh
+shellcheck -S warning on_boot.sh tests/run.sh
+```
+
+The tests use Python's standard library, temporary paths, and command stubs.
+They do not require a gateway or send network traffic.
