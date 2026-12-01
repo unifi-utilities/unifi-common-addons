@@ -911,7 +911,7 @@ class Reconciler:
         }
         try:
             watchdog = load_recovery(config["watchdog_path"])
-            result["watchdog"] = watchdog or {"phase": "pending", "healthy": None}
+            result["watchdog"] = watchdog or {"phase": "pending", "healthy": False}
             if watchdog and (watchdog.get("config_digest") != config_digest(config)
                              or now - int(watchdog.get("checked_at", 0)) > 600):
                 result["watchdog"].update({"healthy": False, "phase": "stale"})

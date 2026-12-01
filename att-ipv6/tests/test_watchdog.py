@@ -213,3 +213,9 @@ def test_busy_reconciler_does_not_consume_watchdog_repair_budget(watchdog, recon
     assert result["phase"] == "busy"
     assert result["attempts"] == 0
     assert commands == []
+
+
+def test_missing_watchdog_observation_cannot_report_healthy(watchdog, reconciler):
+    guard, _, _, _, path = watchdog
+    status = reconciler.Reconciler(path, run=guard.run).status()
+    assert status["watchdog"] == {"healthy": False, "phase": "pending"}
