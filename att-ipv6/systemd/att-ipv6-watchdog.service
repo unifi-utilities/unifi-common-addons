@@ -1,0 +1,22 @@
+[Unit]
+Description=Detect and repair silent IPv6 acquisition failures
+After=network-online.target att-ipv6-acquire.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+TimeoutStartSec=5min
+ExecStart=/data/att-ipv6/att-ipv6 watchdog
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true
+ReadWritePaths=/run/att-ipv6 /data/att-ipv6/state
+ReadOnlyPaths=/data/att-ipv6/config.json /data/att-ipv6/integration-api.key
+ReadOnlyPaths=/etc/resolv.conf
+ReadOnlyPaths=-/run/resolv.conf.d -/run/dnsmasq.conf.d -/run/dnsmasq.dhcp.conf.d
+ReadOnlyPaths=-/data/unifi -/data/unifi-core -/var/lib/unifi
+InaccessiblePaths=-/lib/netifd/dhcpv6.script -/etc/odhcp6c.user -/etc/odhcp6c.user.d -/usr/sbin/odhcp6c-update
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK

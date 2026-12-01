@@ -179,3 +179,41 @@ systemctl status att-ipv6-acquire.service
 journalctl -u att-ipv6-recover.service
 journalctl -u att-ipv6-acquire.service
 ```
+
+## Silent-failure watchdog
+
+The enabled `att-ipv6-watchdog.timer` checks every minute, including when the
+client remains alive in stateless mode and emits no `bound` event. Two minutes
+of continuous failure permits an IPv6-only repair. The watchdog reasserts WAN
+RA handling, restarts the guarded managed client, and waits up to two minutes
+for acquisition. If it remains partial, it permits one sequential priming cycle
+per incident. A temporary hook timeout does not skip the other missing IAIDs.
+All temporary clients stop before the full client resumes.
+
+Failed repairs retry after 15 minutes, then hourly. The private file
+`/data/att-ipv6/state/watchdog.json` retains incident age, repair attempts and
+cooldown across reboots. Ten minutes of verified health resets that budget.
+Repeated hook events do not reset incident age. Corrupt state or a changed
+acquisition contract requires operator review before further repair.
+
+The optional `probe_targets` array accepts IPv6 addresses, not hostnames. When
+set, each configured LAN gateway address probes these targets; at least one
+must respond for each LAN source. The default is an empty array because probe
+destinations are deployment-owned. Failed probes are reported separately from
+missing leases and API/configuration failures. API/configuration failures do
+not restart an otherwise healthy acquisition client.
+
+Recovery and reconciliation share a non-blocking operation lock. The watchdog
+has an additional lock covering observation waits. Neither repair nor health
+checks modify DNS, resolver files, firewall policy, or IPv4 configuration.
+
+Inspect without changing state:
+
+```sh
+/data/att-ipv6/att-ipv6 status --json
+systemctl status att-ipv6-watchdog.timer
+journalctl -u att-ipv6-watchdog.service
+```
+
+Run `att-ipv6 watchdog` manually only when repair is intended; it can restart
+the acquisition client when the incident threshold and cooldown permit it.

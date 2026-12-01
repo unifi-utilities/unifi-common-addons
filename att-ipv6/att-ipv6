@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import ipaddress
@@ -99,6 +100,10 @@ def validate_config(raw: dict[str, Any]) -> dict[str, Any]:
     config.setdefault("acquisition_path", "/run/att-ipv6/acquisition.json")
     config.setdefault("lock_path", "/run/att-ipv6/reconciler.lock")
     config.setdefault("recovery_path", "/run/att-ipv6/recovery.json")
+    config.setdefault("watchdog_path", "/data/att-ipv6/state/watchdog.json")
+    config.setdefault("probe_targets", [])
+    _require(isinstance(config["probe_targets"], list), "probe_targets must be a list")
+    config["probe_targets"] = [_ipv6_address(str(value), "probe target") for value in config["probe_targets"]]
     config.setdefault("ra_priority", "HIGH")
     config.setdefault("dhcpv6_suffix_range", {"start": "::2", "stop": "::7d1"})
     config.setdefault("dhcpv6_lease_seconds", 86400)
@@ -224,6 +229,19 @@ def load_recovery(path: Path | str) -> dict[str, Any] | None:
     _require(isinstance(value, dict), "recovery state must be an object")
     _require(value.get("schema") == 1, "unsupported recovery state schema")
     return value
+
+
+@contextmanager
+def operation_lock(config: dict[str, Any]):
+    """Serialize client recovery and network writes; hooks must never wait."""
+    path = Path(config["lock_path"])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ReconcileError("another IPv6 operation is in progress") from exc
+        yield
 
 
 def validate_acquisition(
@@ -888,6 +906,21 @@ class Reconciler:
             },
         }
         try:
+            watchdog = load_recovery(config["watchdog_path"])
+            result["watchdog"] = watchdog or {"phase": "pending", "healthy": None}
+            if watchdog and (watchdog.get("config_digest") != config_digest(config)
+                             or now - int(watchdog.get("checked_at", 0)) > 600):
+                result["watchdog"].update({"healthy": False, "phase": "stale"})
+        except (ReconcileError, ValueError, TypeError) as exc:
+            result["watchdog"] = {"healthy": False, "phase": "invalid", "error": str(exc)}
+        # WAN and LAN observations must remain visible even without a binding.
+        try:
+            addresses, routes = self._network_state()
+            result["network"]["wan"] = wan_network_status(config, routes, sysctl_root=self.sysctl_root)
+            result["network"]["observed_addresses"] = addresses
+        except ReconcileError as exc:
+            result["network"]["error"] = str(exc)
+        try:
             state = load_acquisition(config["acquisition_path"])
             result["acquisition"]["status"] = state.get("status", "unknown")
             assignments = validate_acquisition(config, state, now=now)
@@ -922,9 +955,7 @@ class Reconciler:
         config = load_config(self.config_path)
         _require(config["active"], "reconciliation is not active")
         _require(self._client_active(), "acquisition client is not active")
-        Path(config["lock_path"]).parent.mkdir(parents=True, exist_ok=True)
-        with Path(config["lock_path"]).open("w", encoding="utf-8") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        with operation_lock(config):
             self.wan_guard(config)
             assignments = self._assignments_with_contract_recovery(config)
             state = load_acquisition(config["acquisition_path"])
@@ -1283,6 +1314,11 @@ class RecoveryManager:
 
     def process(self, *, force: bool = False) -> dict[str, Any]:
         config = load_config(self.config_path)
+        _require(config["active"], "recovery is not active")
+        with operation_lock(config):
+            return self._process(config, force=force)
+
+    def _process(self, config: dict[str, Any], *, force: bool) -> dict[str, Any]:
         now = int(self.now())
         digest = config_digest(config)
         recovery = load_recovery(config["recovery_path"])
@@ -1347,11 +1383,14 @@ class RecoveryManager:
 
         prime_error: Exception | None = None
         for iaid in missing:
+            self.free_guard()
             try:
                 self.primer(config, iaid)
             except (OSError, ReconcileError, subprocess.SubprocessError) as exc:
                 prime_error = exc
-                break
+                # A hook timeout must not prevent attempts for the other IAIDs.
+                # Each primer terminates its process before ownership is checked.
+                self.free_guard()
 
         started = self._systemctl("start")
         if not started:
@@ -1362,6 +1401,143 @@ class RecoveryManager:
             recovery.update({"phase": "awaiting_full", "outcome": "primed_missing_iaids"})
         self._write(config, recovery)
         return recovery
+
+
+class Watchdog:
+    """Detect silent loss and rate-limit IPv6-only repairs across reboots."""
+
+    def __init__(self, config_path=DEFAULT_CONFIG_PATH, *, run=subprocess.run,
+                 now=time.time, sleep=time.sleep, observer=None,
+                 managed_guard=None, free_guard=assert_no_acquisition_client):
+        self.config_path = Path(config_path)
+        self.run, self.now, self.sleep = run, now, sleep
+        self.observer = observer or Reconciler(config_path, run=run, now=now, sleep=sleep)
+        self.managed_guard = managed_guard or (lambda config: assert_managed_client(config, run=run))
+        self.free_guard = free_guard
+
+    def _observe(self, config):
+        status = self.observer.status()
+        acquisition_ok = status.get("acquisition", {}).get("ok") is True
+        wan_ok = status.get("network", {}).get("wan", {}).get("ok") is True
+        healthy = all((status.get("client", {}).get("active") is True,
+                       acquisition_ok, wan_ok, status.get("api", {}).get("ok") is True,
+                       status.get("network", {}).get("ok") is True))
+        probes = {}
+        if healthy and config["probe_targets"]:
+            assignments = status["acquisition"]["assignments"]
+            for delegation in config["delegations"]:
+                prefix = ipaddress.ip_network(assignments[delegation["id"]]["prefix"])
+                source = str(prefix.network_address + 1)
+                probes[delegation["id"]] = any(
+                    self.run(["ping", "-6", "-n", "-I", source, "-c", "1", "-W", "2", target],
+                             check=False, capture_output=True, text=True, timeout=5).returncode == 0
+                    for target in config["probe_targets"]
+                )
+            healthy = all(probes.values())
+        if not status.get("client", {}).get("active"):
+            reason = "client_inactive"
+        elif not acquisition_ok:
+            reason = "acquisition_invalid"
+        elif not wan_ok:
+            reason = "wan_unhealthy"
+        elif probes and not all(probes.values()):
+            reason = "connectivity_failed"
+        else:
+            reason = "configuration_unhealthy"
+        return healthy, reason, probes
+
+    def _save(self, config, state):
+        atomic_write(config["watchdog_path"], json.dumps(state, sort_keys=True, indent=2).encode() + b"\n")
+        return state
+
+    def process(self):
+        config = load_config(self.config_path)
+        if not config["active"]:
+            return {"schema": 1, "phase": "disabled"}
+        # A separate lock covers the full watchdog run, including observation
+        # waits. Network/client writes still share operation_lock with hooks.
+        with operation_lock({**config, "lock_path": config["lock_path"] + ".watchdog"}):
+            return self._process(config)
+
+    def _process(self, config):
+        now = int(self.now())
+        digest = config_digest(config)
+        state = load_recovery(config["watchdog_path"]) or {
+            "schema": 1, "config_digest": digest, "phase": "healthy", "attempts": 0,
+        }
+        _require(state.get("config_digest") == digest, "watchdog acquisition contract changed; review persistent state")
+        healthy, reason, probes = self._observe(config)
+        state.update({"checked_at": now, "healthy": healthy, "probes": probes})
+        if healthy:
+            state.setdefault("healthy_since", now)
+            state["phase"] = "healthy"
+            if now - state["healthy_since"] >= 600:
+                state = {"schema": 1, "config_digest": digest, "phase": "healthy",
+                         "healthy": True, "attempts": 0, "checked_at": now, "healthy_since": state["healthy_since"], "probes": probes}
+            return self._save(config, state)
+
+        state.pop("healthy_since", None)
+        state.setdefault("opened_at", now)
+        state.update({"reason": reason, "phase": "suspect"})
+        if now - state["opened_at"] < 120:
+            return self._save(config, state)
+        # Configuration/API failures require reconciliation, not DHCP churn.
+        if reason == "configuration_unhealthy":
+            state["phase"] = "blocked"
+            return self._save(config, state)
+        if now < state.get("next_attempt_at", 0):
+            state["phase"] = "cooldown"
+            return self._save(config, state)
+
+        state["phase"] = "repairing"
+        state["attempts"] += 1
+        state["last_attempt_at"] = now
+        state["next_attempt_at"] = now + (900 if state["attempts"] == 1 else 3600)
+        self._save(config, state)  # Consume the budget before any mutation.
+        try:
+            with operation_lock(config):
+                try:
+                    observation = load_acquisition(config["acquisition_path"])
+                except ReconcileError:
+                    # Missing state may be repaired; malformed state must not
+                    # bypass an identity or contract mismatch.
+                    _require(not Path(config["acquisition_path"]).exists(), "invalid acquisition state")
+                else:
+                    RecoveryManager._check_observation(config, observation)
+                self.observer.wan_guard(config)
+                if reason != "wan_unhealthy":
+                    active = self.run(["systemctl", "is-active", "--quiet", "att-ipv6-acquire.service"],
+                                      check=False, capture_output=True, text=True).returncode == 0
+                    if active:
+                        self.managed_guard(config)
+                    else:
+                        self.free_guard()
+                    result = self.run(["systemctl", "restart", "att-ipv6-acquire.service"],
+                                      check=False, capture_output=True, text=True, timeout=45)
+                    _require(result.returncode == 0, "unable to restart managed acquisition")
+
+            if reason != "wan_unhealthy":
+                for _ in range(60):
+                    observed = self.observer.status()
+                    if observed.get("acquisition", {}).get("ok") is True:
+                        break
+                    self.sleep(2)
+                if (not observed.get("acquisition", {}).get("ok") and not state.get("primed")):
+                    try:
+                        observation = load_acquisition(config["acquisition_path"])
+                    except ReconcileError:
+                        observation = {}
+                    # Complete-but-expired and starting clients need a restart,
+                    # not the partial-binding primer.
+                    if str(observation.get("status", "")).startswith("acquiring="):
+                        state["primed"] = True
+                        self._save(config, state)
+                        RecoveryManager(self.config_path, run=self.run, now=self.now,
+                                        managed_guard=self.managed_guard, free_guard=self.free_guard).process(force=True)
+            state.update({"phase": "cooldown", "outcome": "repair_attempted"})
+        except (ReconcileError, OSError, subprocess.SubprocessError) as exc:
+            state.update({"phase": "cooldown", "outcome": str(exc)})
+        return self._save(config, state)
 
 
 def _healthy(result: dict[str, Any]) -> bool:
@@ -1377,6 +1553,7 @@ def _healthy(result: dict[str, Any]) -> bool:
             all(item.get("desired") for item in result.get("api", {}).get("networks", {}).values()),
             result.get("network", {}).get("ok") is True,
             result.get("recovery", {}).get("healthy") is True,
+            result.get("watchdog", {}).get("healthy") is not False,
             all(result.get("permissions", {}).values()),
         )
     )
@@ -1397,6 +1574,7 @@ def build_parser() -> argparse.ArgumentParser:
     recover.add_argument("--force", action="store_true")
     subparsers.add_parser("client-guard")
     subparsers.add_parser("wan-guard")
+    subparsers.add_parser("watchdog")
     return parser
 
 
@@ -1414,6 +1592,8 @@ def main(argv: list[str] | None = None) -> int:
             result = Reconciler(args.config).wan_guard()
         elif args.command == "recover":
             result = RecoveryManager(args.config).process(force=args.force)
+        elif args.command == "watchdog":
+            result = Watchdog(args.config).process()
         else:
             reconciler = Reconciler(args.config)
             result = reconciler.apply() if args.command == "apply" else reconciler.status()
