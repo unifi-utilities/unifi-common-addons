@@ -57,7 +57,7 @@ def _require(condition: bool, message: str) -> None:
 
 def _int(value: Any, field: str) -> int:
     """Convert untrusted config or state values without leaking a traceback."""
-    if isinstance(value, bool):
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
         raise ReconcileError(f"{field} must be an integer")
     try:
         return int(value)

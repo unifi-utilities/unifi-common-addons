@@ -344,7 +344,7 @@ class WatchdogTests(unittest.TestCase):
     config = self.reconciler.load_config(path)
     saved = Path(config["watchdog_path"])
     saved.parent.mkdir()
-    for field, value in (("attempts", -1), ("attempts", True), ("next_attempt_at", "invalid"), ("primed", "false")):
+    for field, value in (("attempts", -1), ("attempts", True), ("attempts", 1.5), ("next_attempt_at", "invalid"), ("primed", "false")):
       with self.subTest(field=field, value=value):
         saved.write_text(json.dumps({"schema": 1, "config_digest": self.reconciler.config_digest(config), field: value}))
         with self.assertRaises(self.reconciler.ReconcileError):
