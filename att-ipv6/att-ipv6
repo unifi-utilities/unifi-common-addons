@@ -236,15 +236,21 @@ def load_recovery(path: Path | str) -> dict[str, Any] | None:
 
 
 @contextmanager
-def operation_lock(config: dict[str, Any]):
-    """Serialize client recovery and network writes; hooks must never wait."""
+def operation_lock(config: dict[str, Any], *, wait_seconds: float = 0):
+    """Serialize mutations; recovery may wait briefly for reconciliation."""
     path = Path(config["lock_path"])
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise OperationBusy("another IPv6 operation is in progress") from exc
+        deadline = time.monotonic() + wait_seconds
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError as exc:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise OperationBusy("another IPv6 operation is in progress") from exc
+                time.sleep(min(0.1, remaining))
         yield
 
 
@@ -1319,7 +1325,7 @@ class RecoveryManager:
     def process(self, *, force: bool = False) -> dict[str, Any]:
         config = load_config(self.config_path)
         _require(config["active"], "recovery is not active")
-        with operation_lock(config):
+        with operation_lock(config, wait_seconds=30):
             return self._process(config, force=force)
 
     def _process(self, config: dict[str, Any], *, force: bool) -> dict[str, Any]:
@@ -1327,14 +1333,11 @@ class RecoveryManager:
         digest = config_digest(config)
         recovery = load_recovery(config["recovery_path"])
 
-        if recovery is not None:
-            _require(
-                recovery.get("config_digest") == digest,
-                "recovery state belongs to a different acquisition contract",
-            )
-
         state = load_acquisition(config["acquisition_path"])
         self._check_observation(config, state)
+        if recovery is not None and recovery.get("config_digest") != digest:
+            # Only a validated observation of the new contract retires old state.
+            recovery = None
         status = str(state.get("status", ""))
         complete = status.startswith("complete=")
 
@@ -1382,28 +1385,35 @@ class RecoveryManager:
         }
         self._write(config, recovery)
 
-        _require(self._systemctl("stop"), "unable to stop managed acquisition client")
-        self.free_guard()
-
         prime_error: Exception | None = None
-        for iaid in missing:
+        completed = False
+        try:
+            _require(self._systemctl("stop"), "unable to stop managed acquisition client")
             self.free_guard()
-            try:
-                self.primer(config, iaid)
-            except (OSError, ReconcileError, subprocess.SubprocessError) as exc:
-                prime_error = exc
-                # A hook timeout must not prevent attempts for the other IAIDs.
-                # Each primer terminates its process before ownership is checked.
+            for iaid in missing:
                 self.free_guard()
-
-        started = self._systemctl("start")
-        if not started:
-            recovery.update({"phase": "locked", "outcome": "start_failed"})
-        elif prime_error is not None:
-            recovery.update({"phase": "locked", "outcome": str(prime_error)})
-        else:
-            recovery.update({"phase": "awaiting_full", "outcome": "primed_missing_iaids"})
-        self._write(config, recovery)
+                try:
+                    self.primer(config, iaid)
+                except (OSError, ReconcileError, subprocess.SubprocessError) as exc:
+                    prime_error = exc
+                    # Continue only when the primer has released ownership.
+                    self.free_guard()
+            completed = True
+        except (OSError, ReconcileError, subprocess.SubprocessError) as exc:
+            prime_error = exc
+        finally:
+            # ExecStartPre still enforces identity and UDP/546 ownership.
+            try:
+                started = self._systemctl("start")
+            except (OSError, subprocess.SubprocessError):
+                started = False
+            if not started:
+                recovery.update({"phase": "locked", "outcome": "start_failed"})
+            elif prime_error is not None or not completed:
+                recovery.update({"phase": "locked", "outcome": str(prime_error or "priming_interrupted")})
+            else:
+                recovery.update({"phase": "awaiting_full", "outcome": "primed_missing_iaids"})
+            self._write(config, recovery)
         return recovery
 
 
@@ -1425,6 +1435,7 @@ class Watchdog:
         wan_ok = status.get("network", {}).get("wan", {}).get("ok") is True
         healthy = all((status.get("client", {}).get("active") is True,
                        acquisition_ok, wan_ok, status.get("api", {}).get("ok") is True,
+                       all(item.get("desired") is True for item in status.get("api", {}).get("networks", {}).values()),
                        status.get("network", {}).get("ok") is True))
         probes = {}
         if healthy and config["probe_targets"]:
@@ -1432,11 +1443,16 @@ class Watchdog:
             for delegation in config["delegations"]:
                 prefix = ipaddress.ip_network(assignments[delegation["id"]]["prefix"])
                 source = str(prefix.network_address + 1)
-                probes[delegation["id"]] = any(
-                    self.run(["ping", "-6", "-n", "-I", source, "-c", "1", "-W", "2", target],
-                             check=False, capture_output=True, text=True, timeout=5).returncode == 0
-                    for target in config["probe_targets"]
-                )
+                probes[delegation["id"]] = False
+                for target in config["probe_targets"]:
+                    try:
+                        success = self.run(["ping", "-6", "-n", "-I", source, "-c", "1", "-W", "2", target],
+                                           check=False, capture_output=True, text=True, timeout=5).returncode == 0
+                    except subprocess.TimeoutExpired:
+                        success = False
+                    if success:
+                        probes[delegation["id"]] = True
+                        break
             healthy = all(probes.values())
         if not status.get("client", {}).get("active"):
             reason = "client_inactive"
@@ -1469,10 +1485,24 @@ class Watchdog:
         state = load_recovery(config["watchdog_path"]) or {
             "schema": 1, "config_digest": digest, "phase": "healthy", "attempts": 0,
         }
-        _require(state.get("config_digest") == digest, "watchdog acquisition contract changed; review persistent state")
+        for field in ("attempts", "checked_at", "healthy_since", "opened_at", "last_attempt_at", "next_attempt_at"):
+            if field in state:
+                state[field] = _int(state[field], f"watchdog {field}")
+                _require(state[field] >= 0, f"watchdog {field} must not be negative")
+        _require(isinstance(state.get("config_digest"), str) and bool(state["config_digest"]), "watchdog contract is invalid")
+        if "primed" in state:
+            _require(isinstance(state["primed"], bool), "watchdog primed must be boolean")
+        if state.get("config_digest") != digest:
+            # New requests need fresh observations, but configuration edits must
+            # not bypass an existing repair cooldown.
+            state = {**{key: state[key] for key in ("attempts", "last_attempt_at", "next_attempt_at") if key in state},
+                     "schema": 1, "config_digest": digest, "phase": "healthy"}
+        state.setdefault("attempts", 0)
         healthy, reason, probes = self._observe(config)
         state.update({"checked_at": now, "healthy": healthy, "probes": probes})
         if healthy:
+            state.pop("opened_at", None)
+            state.pop("reason", None)
             state.setdefault("healthy_since", now)
             state["phase"] = "healthy"
             if now - state["healthy_since"] >= 600:
@@ -1481,6 +1511,8 @@ class Watchdog:
             return self._save(config, state)
 
         state.pop("healthy_since", None)
+        if state.get("reason") != reason:
+            state["opened_at"] = now
         state.setdefault("opened_at", now)
         state.update({"reason": reason, "phase": "suspect"})
         if now - state["opened_at"] < 120:
@@ -1538,8 +1570,12 @@ class Watchdog:
                     if str(observation.get("status", "")).startswith("acquiring="):
                         state["primed"] = True
                         self._save(config, state)
-                        RecoveryManager(self.config_path, run=self.run, now=self.now,
-                                        managed_guard=self.managed_guard, free_guard=self.free_guard).process(force=True)
+                        try:
+                            RecoveryManager(self.config_path, run=self.run, now=self.now,
+                                            managed_guard=self.managed_guard, free_guard=self.free_guard).process(force=True)
+                        except OperationBusy:
+                            state.pop("primed", None)
+                            raise
             state.update({"phase": "cooldown", "outcome": "repair_attempted"})
         except OperationBusy as exc:
             if not mutation_started:

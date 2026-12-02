@@ -193,8 +193,11 @@ All temporary clients stop before the full client resumes.
 Failed repairs retry after 15 minutes, then hourly. The private file
 `/data/att-ipv6/state/watchdog.json` retains incident age, repair attempts and
 cooldown across reboots. Ten minutes of verified health resets that budget.
-Repeated hook events do not reset incident age. Corrupt state or a changed
-acquisition contract requires operator review before further repair.
+Repeated hook events do not reset incident age. A healthy observation or a
+different failure reason starts a fresh two-minute debounce without clearing
+the repair cooldown. Valid configuration changes refresh observations and
+priming eligibility while preserving the cooldown. Acquisition identity and
+contract checks still apply. Corrupt saved state fails closed for operator review.
 
 The optional `probe_targets` array accepts IPv6 addresses, not hostnames. When
 set, each configured LAN gateway address probes these targets; at least one
@@ -202,9 +205,18 @@ must respond for each LAN source. The default is an empty array because probe
 destinations are deployment-owned. Failed probes are reported separately from
 missing leases and API/configuration failures. API/configuration failures do
 not restart an otherwise healthy acquisition client.
+An upstream outage can also fail these probes and cause periodic client
+restarts that cannot repair provider routing. Leave `probe_targets` empty if
+recovery should depend only on local acquisition and routing checks.
 
-Recovery and reconciliation share a non-blocking operation lock. The watchdog
-has an additional lock covering observation waits. Neither repair nor health
+Recovery and reconciliation share an operation lock. Recovery waits up to
+30 seconds for a competing writer, then reports busy; the watchdog provides
+another opportunity to repair persistent failures. Reconciliation skips a busy
+lock and retries on its timer. The watchdog has an additional lock covering
+observation waits. Its service has no overall start timeout, so systemd cannot
+kill it while priming has stopped the full client. Individual primer waits are
+bounded, and cleanup always attempts to restart the guarded full client.
+Neither repair nor health
 checks modify DNS, resolver files, firewall policy, or IPv4 configuration.
 
 Inspect without changing state:

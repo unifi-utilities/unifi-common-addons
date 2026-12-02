@@ -5,7 +5,7 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-TimeoutStartSec=5min
+TimeoutStartSec=infinity
 ExecStart=/data/att-ipv6/att-ipv6 watchdog
 ProtectSystem=strict
 ProtectHome=true
