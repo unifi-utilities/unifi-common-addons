@@ -604,6 +604,21 @@ class RecoveryTests(unittest.TestCase):
     assert result["phase"] == "locked"
     assert self.active is False
 
+  def test_malformed_primer_observation_cannot_be_treated_as_acquired(self):
+    def publish_invalid(*args, **kwargs):
+      Path(self.config["acquisition_path"]).write_text(json.dumps({"assignments": []}))
+      return process
+
+    with patch.object(self.module.subprocess, "Popen") as factory:
+      process = factory.return_value
+      process.poll.return_value = None
+      process.wait.return_value = 0
+      factory.side_effect = publish_invalid
+      with patch.object(self.module.time, "monotonic", side_effect=[0, 0, 999]):
+        with self.assertRaises(self.module.ReconcileError):
+          self.manager._prime_iaid(self.config, 18)
+      process.terminate.assert_called_once()
+
 
 if __name__ == "__main__":
   unittest.main()

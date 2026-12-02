@@ -1296,6 +1296,7 @@ class RecoveryManager:
                 except ReconcileError:
                     state = {}
                 assignments = state.get("assignments", {})
+                _require(isinstance(assignments, dict), "primer assignments must be an object")
                 assignment = assignments.get(str(iaid), {})
                 try:
                     valid_lifetime = int(assignment.get("valid_lifetime", 0))
