@@ -4,7 +4,7 @@
 <!-- Use [x] to mark an item done before creation, or just click the checkboxes with the device pointer after creation -->
 
 - [ ] Have you followed the guidelines in our [Contributing](https://github.com/unifi-utilities/unifi-common-addons/blob/main/.github/CONTRIBUTING.md) document?
-- [ ] Have you checked to ensure there aren't other open [Pull Requests](https://github.com/unifi-utilities-addons/unifi-common/pulls) for the same change?
+- [ ] Have you checked to ensure there aren't other open [Pull Requests](https://github.com/unifi-utilities/unifi-common-addons/pulls) for the same change?
 - [ ] Have you added an explanation of what your changes do and why you'd like us to include them?
 - [ ] Have you written new tests (excluding integration tests) for your changes (if applicable)?
 - [ ] Have you successfully run your changes locally?
