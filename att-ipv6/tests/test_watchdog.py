@@ -164,10 +164,30 @@ class WatchdogTests(unittest.TestCase):
     config = reconciler.load_config(guard.config_path)
     path = Path(config["watchdog_path"])
     path.parent.mkdir()
-    path.write_text("bad json")
-    with self.assertRaises(reconciler.ReconcileError):
-      guard.process()
-    assert commands == []
+    for contents in ("bad json", "[]", '{"schema": 2}'):
+      with self.subTest(contents=contents):
+        path.write_text(contents)
+        with self.assertRaises(reconciler.ReconcileError) as caught:
+          guard.process()
+        assert str(path) in str(caught.exception)
+        assert commands == []
+    status = reconciler.Reconciler(guard.config_path, run=guard.run).status()
+    assert status["watchdog"]["phase"] == "invalid"
+    assert str(path) in status["watchdog"]["error"]
+
+  def test_removing_state_resets_watchdog_history(self):
+    guard, clock, _, commands, path = self.watchdog
+    guard.process()
+    clock[0] += 120
+    assert guard.process()["attempts"] == 1
+    before = list(commands)
+    config = self.reconciler.load_config(path)
+    Path(config["watchdog_path"]).unlink()
+    result = guard.process()
+    assert result["attempts"] == 0
+    assert result["phase"] == "suspect"
+    assert "next_attempt_at" not in result
+    assert commands == before
 
   def test_healthy_client_is_never_restarted_and_budget_resets_after_stability(self):
     watchdog = self.watchdog

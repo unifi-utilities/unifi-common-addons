@@ -199,6 +199,28 @@ the repair cooldown. Valid configuration changes refresh observations and
 priming eligibility while preserving the cooldown. Acquisition identity and
 contract checks still apply. Corrupt saved state fails closed for operator review.
 
+Errors name the state file that could not be read or validated. Removing the
+watchdog file resets its incident history, repair budget, cooldown, and priming
+eligibility. The next check starts a fresh observation; it does not change the
+configuration or acquisition state. Use this only after reviewing the error.
+For the default path, stop new checks and wait for any running repair to finish:
+
+```sh
+systemctl stop att-ipv6-watchdog.timer
+case "$(systemctl show -p ActiveState --value att-ipv6-watchdog.service)" in
+  inactive|failed)
+    rm -f -- /data/att-ipv6/state/watchdog.json
+    systemctl start att-ipv6-watchdog.timer
+    ;;
+  *)
+    echo 'Wait for the watchdog repair to finish, then run these commands again.'
+    ;;
+esac
+```
+
+If `watchdog_path` is customized, use the path named in the error. Do not stop
+a running repair to reset its history.
+
 The optional `probe_targets` array accepts IPv6 addresses, not hostnames. When
 set, each configured LAN gateway address probes these targets; at least one
 must respond for each LAN source. The default is an empty array because probe

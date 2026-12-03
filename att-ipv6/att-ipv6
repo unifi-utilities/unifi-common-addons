@@ -229,9 +229,9 @@ def load_recovery(path: Path | str) -> dict[str, Any] | None:
     except FileNotFoundError:
         return None
     except (OSError, json.JSONDecodeError) as exc:
-        raise ReconcileError(f"unable to read recovery state: {exc}") from exc
-    _require(isinstance(value, dict), "recovery state must be an object")
-    _require(value.get("schema") == 1, "unsupported recovery state schema")
+        raise ReconcileError(f"unable to read state {path}: {exc}") from exc
+    _require(isinstance(value, dict), f"state {path} must be an object")
+    _require(value.get("schema") == 1, f"unsupported state schema in {path}")
     return value
 
 
