@@ -83,7 +83,7 @@ For an upgrade, run `sudo ./install`; the existing configuration, key, and
 activation state are preserved.
 
 Installing a configuration with `active=false` deactivates the addon: the
-installer disables and stops the acquisition, recovery, and reconciliation
+installer disables and stops the acquisition, watchdog, recovery, and reconciliation
 units, and the acquisition client refuses to start while the configuration is
 inactive.
 
@@ -179,3 +179,87 @@ systemctl status att-ipv6-acquire.service
 journalctl -u att-ipv6-recover.service
 journalctl -u att-ipv6-acquire.service
 ```
+
+## Silent-failure watchdog
+
+The enabled `att-ipv6-watchdog.timer` checks every minute, including when the
+client remains alive in stateless mode and emits no `bound` event. Two minutes
+of continuous failure permits an IPv6-only repair. The watchdog reasserts WAN
+RA handling, restarts the guarded managed client, and waits up to two minutes
+for acquisition. If it remains partial, it permits one sequential priming cycle
+per incident. A temporary hook timeout does not skip the other missing IAIDs.
+All temporary clients stop before the full client resumes.
+
+Failed repairs retry after 15 minutes, then hourly. The private file
+`/data/att-ipv6/state/watchdog.json` retains incident age, repair attempts and
+cooldown across reboots. Ten minutes of verified health resets that budget.
+Repeated hook events do not reset incident age. A healthy observation or a
+different failure reason starts a fresh two-minute debounce without clearing
+the repair cooldown. Valid configuration changes refresh observations and
+priming eligibility while preserving the cooldown. Acquisition identity and
+contract checks still apply. Corrupt saved state fails closed for operator review.
+
+Errors name the state file that could not be read or validated. Removing the
+watchdog file resets its incident history, repair budget, cooldown, and priming
+eligibility. The next check starts a fresh observation; it does not change the
+configuration or acquisition state. Use this only after reviewing the error.
+For the default path, stop new checks and wait for any running repair to finish:
+
+```sh
+systemctl stop att-ipv6-watchdog.timer
+case "$(systemctl show -p ActiveState --value att-ipv6-watchdog.service)" in
+  inactive|failed)
+    rm -f -- /data/att-ipv6/state/watchdog.json
+    systemctl start att-ipv6-watchdog.timer
+    ;;
+  *)
+    echo 'Wait for the watchdog repair to finish, then run these commands again.'
+    ;;
+esac
+```
+
+If `watchdog_path` is customized, use the path named in the error. Do not stop
+a running repair to reset its history.
+
+The optional `probe_targets` array accepts IPv6 addresses, not hostnames. When
+set, each configured LAN gateway address probes these targets; at least one
+must respond for each LAN source. The default is an empty array because probe
+destinations are deployment-owned. Failed probes are reported separately from
+missing leases and API/configuration failures. API/configuration failures do
+not restart an otherwise healthy acquisition client.
+An upstream outage can also fail these probes and cause periodic client
+restarts that cannot repair provider routing. Leave `probe_targets` empty if
+recovery should depend only on local acquisition and routing checks.
+
+Recovery and reconciliation share an operation lock. Recovery waits up to
+30 seconds for a competing writer, then reports busy; the watchdog provides
+another opportunity to repair persistent failures. Reconciliation skips a busy
+lock and retries on its timer. The watchdog has an additional lock covering
+observation waits. Its service has no overall start timeout, so systemd cannot
+kill it while priming has stopped the full client. Individual primer waits are
+bounded, and cleanup always attempts to restart the guarded full client.
+Neither repair nor health
+checks modify DNS, resolver files, firewall policy, or IPv4 configuration.
+
+Inspect without changing state:
+
+```sh
+/data/att-ipv6/att-ipv6 status --json
+systemctl status att-ipv6-watchdog.timer
+journalctl -u att-ipv6-watchdog.service
+```
+
+Run `att-ipv6 watchdog` manually only when repair is intended; it can restart
+the acquisition client when the incident threshold and cooldown permit it.
+
+## Off-gateway tests
+
+From the addon directory, run:
+
+```sh
+sh tests/run.sh
+shellcheck -S warning on_boot.sh tests/run.sh
+```
+
+The tests use Python's standard library, temporary paths, and command stubs.
+They do not require a gateway or send network traffic.
