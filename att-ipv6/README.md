@@ -109,6 +109,9 @@ Important fields are:
   server associates it with a different IAID, and rejects the configuration
   if that prefix is absent. Use this for migrations that must preserve existing
   subnet identity.
+  Without a hint, a network that already has a static prefix keeps it whenever
+  that prefix is still delegated, even if the server now returns it under a
+  different IAID. Remaining networks are matched by IAID.
 - `network`, `vlan_id`, and `bridge`: values that must resolve to the same
   UniFi network and live Linux bridge.
 - `ra_priority`, `dhcpv6_suffix_range`, and `dhcpv6_lease_seconds`: static LAN
@@ -164,7 +167,10 @@ identity or ownership checks. Recovery controls only the acquisition process;
 it never changes UniFi networks, addresses, routes, or resolver files.
 
 The reconciler maps acquired prefixes to configured UniFi networks by
-`prefix_hint` when present, otherwise by IAID. It writes static IPv6 network
+`prefix_hint` when present, then by each network's current static prefix,
+otherwise by IAID. `status --json` reports the raw leases under `acquisition.leases`,
+keyed by IAID, and fills `acquisition.assignments` only after the leases are
+mapped to networks. It writes static IPv6 network
 configuration through the Integration API, verifies API readback, and verifies
 exact bridge addresses and kernel-connected routes. It never
 edits resolver, dnsmasq, interface, or UniFi runtime configuration files.
