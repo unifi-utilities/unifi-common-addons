@@ -256,7 +256,7 @@ def operation_lock(config: dict[str, Any], *, wait_seconds: float = 0):
 
 def validate_acquisition(
     config: dict[str, Any], state: dict[str, Any], *, now: int
-) -> dict[str, dict[str, Any]]:
+) -> dict[int, dict[str, Any]]:
     _require(state.get("schema") == 1, "unsupported acquisition state schema")
     if state.get("config_digest") != config_digest(config):
         raise AcquisitionContractChanged(
@@ -288,26 +288,13 @@ def validate_acquisition(
         _require(expires == observed + valid, f"IAID {iaid} expiry is stale")
         _require(expires - now >= config["minimum_valid_lifetime"], f"IAID {iaid} has insufficient valid lifetime")
         by_iaid[iaid] = {**item, "prefix": prefix}
-    by_prefix = {item["prefix"]: item for item in by_iaid.values()}
-    resolved = {}
-    used_iaids: set[int] = set()
     for delegation in config["delegations"]:
         if "prefix_hint" in delegation:
-            assignment = by_prefix.get(delegation["prefix_hint"])
             _require(
-                assignment is not None,
+                delegation["prefix_hint"] in prefixes,
                 f"configured prefix hint {delegation['prefix_hint']} was not delegated",
             )
-        else:
-            assignment = by_iaid[delegation["iaid"]]
-        _require(
-            assignment["iaid"] not in used_iaids,
-            f"delegated IAID {assignment['iaid']} maps to multiple networks",
-        )
-        used_iaids.add(assignment["iaid"])
-        resolved[delegation["id"]] = assignment
-    _require(used_iaids == expected_iaids, "acquisition mapping is incomplete")
-    return resolved
+    return by_iaid
 
 
 def atomic_write(path: Path | str, data: bytes, mode: int = 0o600) -> None:
@@ -627,6 +614,88 @@ def build_network_payload(network: dict[str, Any], prefix: str, config: dict[str
     return payload
 
 
+def _current_static_prefix(network: dict[str, Any]) -> str | None:
+    ipv6 = network.get("ipv6Configuration") or {}
+    if ipv6.get("interfaceType") != "STATIC" or ipv6.get("prefixLength") != 64:
+        return None
+    try:
+        return str(ipaddress.IPv6Interface(f"{ipv6.get('hostIpAddress')}/64").network)
+    except ValueError:
+        return None
+
+
+def stable_assignments(
+    config: dict[str, Any],
+    leases: dict[int, dict[str, Any]],
+    resolved: dict[str, dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Map delegated leases to networks, keeping current prefixes when possible.
+
+    The AT&T gateway can return the same delegated prefixes under different
+    IAIDs after a client restart. Mapping strictly by IAID then asks UniFi to
+    swap prefixes between networks; one such update was rejected with HTTP 400
+    and left the networks unreconciled. Hinted networks take their hinted
+    prefix. Other networks keep their current static prefix when it is still
+    delegated, then take their own IAID's prefix, then any remaining prefix.
+    """
+    by_prefix = {item["prefix"]: item for item in leases.values()}
+    result = {
+        d["id"]: by_prefix[d["prefix_hint"]]
+        for d in config["delegations"] if "prefix_hint" in d
+    }
+    claimed = {item["prefix"] for item in result.values()}
+    pending = []
+    for delegation in config["delegations"]:
+        key = delegation["id"]
+        if key in result:
+            continue
+        current = _current_static_prefix(resolved[key])
+        if current in by_prefix and current not in claimed:
+            result[key] = by_prefix[current]
+            claimed.add(current)
+        else:
+            pending.append(delegation)
+    for delegation in pending:
+        own = leases[delegation["iaid"]]
+        if own["prefix"] not in claimed:
+            result[delegation["id"]] = own
+            claimed.add(own["prefix"])
+    for delegation in pending:
+        if delegation["id"] in result:
+            continue
+        spare = sorted(
+            (item for item in leases.values() if item["prefix"] not in claimed),
+            key=lambda item: item["iaid"],
+        )
+        _require(bool(spare), f"no delegated prefix left for {delegation['id']!r}")
+        result[delegation["id"]] = spare[0]
+        claimed.add(spare[0]["prefix"])
+    return {d["id"]: result[d["id"]] for d in config["delegations"]}
+
+
+def write_order(
+    config: dict[str, Any],
+    resolved: dict[str, dict[str, Any]],
+    assignments: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Order network writes so a prefix is released before it is taken."""
+    held = {d["id"]: _current_static_prefix(resolved[d["id"]]) for d in config["delegations"]}
+    pending = list(config["delegations"])
+    order = []
+    while pending:
+        ready = [
+            d for d in pending
+            if not any(
+                held[other["id"]] == assignments[d["id"]]["prefix"]
+                for other in pending if other is not d
+            )
+        ]
+        # A cyclic swap has no safe order; leave it to UniFi in config order.
+        order.extend(ready or pending)
+        pending = [d for d in pending if d not in order]
+    return order
+
+
 def static_network_status(
     addresses: list[dict[str, Any]],
     routes: list[dict[str, Any]],
@@ -846,9 +915,9 @@ class Reconciler:
             text=True,
         ).returncode == 0
 
-    def _assignments_with_contract_recovery(
+    def _leases_with_contract_recovery(
         self, config: dict[str, Any]
-    ) -> dict[str, dict[str, Any]]:
+    ) -> dict[int, dict[str, Any]]:
         state = load_acquisition(config["acquisition_path"])
         try:
             return validate_acquisition(config, state, now=int(self.now()))
@@ -884,7 +953,7 @@ class Reconciler:
         assignments: dict[str, dict[str, Any]],
     ) -> list[str]:
         changed = []
-        for delegation in config["delegations"]:
+        for delegation in write_order(config, resolved, assignments):
             key = delegation["id"]
             current = resolved[key]
             desired = build_network_payload(current, assignments[key]["prefix"], config)
@@ -904,7 +973,7 @@ class Reconciler:
             "active": config["active"],
             "expected": expected_state(config),
             "client": {"active": self._client_active()},
-            "acquisition": {"ok": False, "status": "missing", "error": None, "assignments": {}},
+            "acquisition": {"ok": False, "status": "missing", "error": None, "leases": {}, "assignments": {}},
             "api": {"ok": False, "site": config["site"], "networks": {}},
             "network": {"ok": False, "missing_addresses": [], "missing_routes": [], "conflicts": []},
             "recovery": recovery_status(config, now=now),
@@ -933,8 +1002,8 @@ class Reconciler:
         try:
             state = load_acquisition(config["acquisition_path"])
             result["acquisition"]["status"] = state.get("status", "unknown")
-            assignments = validate_acquisition(config, state, now=now)
-            result["acquisition"].update({"ok": True, "assignments": assignments})
+            leases = validate_acquisition(config, state, now=now)
+            result["acquisition"].update({"ok": True, "leases": leases})
         except ReconcileError as exc:
             result["acquisition"]["error"] = str(exc)
             return result
@@ -942,6 +1011,8 @@ class Reconciler:
             api = self._api(config)
             site_id, networks = collect_networks(api, config["site"])
             resolved = resolve_networks(config, networks, self._bridge_vlans(config))
+            assignments = stable_assignments(config, leases, resolved)
+            result["acquisition"]["assignments"] = assignments
             result["api"] = {
                 "ok": True,
                 "site": site_id,
@@ -967,13 +1038,14 @@ class Reconciler:
         _require(self._client_active(), "acquisition client is not active")
         with operation_lock(config):
             self.wan_guard(config)
-            assignments = self._assignments_with_contract_recovery(config)
+            leases = self._leases_with_contract_recovery(config)
             state = load_acquisition(config["acquisition_path"])
             state_digest = _digest(state)
             api = self._api(config)
             site_id, networks = collect_networks(api, config["site"])
             bridge_vlans = self._bridge_vlans(config)
             resolved = resolve_networks(config, networks, bridge_vlans)
+            assignments = stable_assignments(config, leases, resolved)
             _require(_digest(load_acquisition(config["acquisition_path"])) == state_digest, "acquisition changed during preflight")
             changed = self._write_networks(api, site_id, config, resolved, assignments)
             deadline = self.now() + 30
