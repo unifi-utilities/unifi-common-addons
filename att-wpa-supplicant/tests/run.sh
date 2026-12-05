@@ -923,7 +923,8 @@ t_runtime_start() {
     run run eth8
     expect_rc 1 "run: refuses a runtime with no library directory"
     expect_out 'no usable library directory' "run: says that the library directory is missing"
-    rm -rf "$(BD)/root"
+    bd=$(BD)
+    rm -rf "${bd:?}/root"
     run run eth8
     expect_rc 1 "run: fails without a runtime"
     expect_out "no runtime at $(BD)/root" "run: names the missing runtime"
