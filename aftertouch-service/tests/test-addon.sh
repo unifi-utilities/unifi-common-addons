@@ -1,6 +1,11 @@
 #!/bin/sh
 set -eu
 
+# run.sh skips config.env when INVOCATION_ID is set, because that means systemd
+# started it. GitHub's runner and many desktop terminals run under systemd and
+# export it, so clear it to test the direct invocation these cases expect.
+unset INVOCATION_ID
+
 ADDON_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 TEST_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/aftertouch-service-test.XXXXXX")
 APP_HOME=$TEST_ROOT/app
