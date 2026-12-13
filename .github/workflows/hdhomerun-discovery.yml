@@ -26,7 +26,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Off-box suite, as a normal user
@@ -45,16 +45,16 @@ jobs:
     permissions:
       contents: read
     env:
-      SHELLCHECK_IMAGE: koalaman/shellcheck@sha256:58f379f5dc85dd049c9795f66706745f7cf9c8638f5149f4a5b87c0d42de4149
+      SHELLCHECK_IMAGE: koalaman/shellcheck:v0.12.0@sha256:58f379f5dc85dd049c9795f66706745f7cf9c8638f5149f4a5b87c0d42de4149
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: shellcheck -S warning
         working-directory: hdhomerun-discovery
         run: |
           # tests/debian.sh passes a script to sh -c in a container, which
-          # shellcheck does not see. Check it as a file.
+          # is invisible to ShellCheck. Check it as a file.
           sed -n "/sh -c '\$/,/') || fail=1\$/p" tests/debian.sh | sed "1d;\$s/') || fail=1\$//" >"$RUNNER_TEMP/debian-inner.sh"
           test -s "$RUNNER_TEMP/debian-inner.sh"
           docker run --rm -v "$PWD:/mnt:ro" -v "$RUNNER_TEMP:/inner:ro" "$SHELLCHECK_IMAGE" -S warning -s sh \

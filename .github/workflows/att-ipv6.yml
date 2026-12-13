@@ -1,0 +1,52 @@
+name: att-ipv6
+
+on:
+  pull_request:
+    paths:
+      - att-ipv6/**
+      - .github/workflows/att-ipv6.yml
+  push:
+    branches:
+      - main
+    paths:
+      - att-ipv6/**
+      - .github/workflows/att-ipv6.yml
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: att-ipv6-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: tests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Off-box suite
+        working-directory: att-ipv6
+        run: sh tests/run.sh
+
+  shellcheck:
+    name: shellcheck
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      SHELLCHECK_IMAGE: koalaman/shellcheck:v0.12.0@sha256:58f379f5dc85dd049c9795f66706745f7cf9c8638f5149f4a5b87c0d42de4149
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: shellcheck -S warning
+        working-directory: att-ipv6
+        run: |
+          mapfile -t files < <(git ls-files '*.sh')
+          test "${#files[@]}" -gt 0
+          docker run --rm -v "$PWD:/mnt:ro" "$SHELLCHECK_IMAGE" -S warning -x "${files[@]}"

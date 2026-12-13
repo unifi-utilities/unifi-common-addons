@@ -1,0 +1,5 @@
+# Left behind by the Python tests (att-ipv6, ra-deprecate).
+__pycache__/
+
+# Local filesystem files
+.DS_Store
