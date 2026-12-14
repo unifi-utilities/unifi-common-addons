@@ -127,7 +127,12 @@ m "setup without a start enables nothing" 's~if confirm "Start it now, and after
 m "setup shows the tuners that answer" 's~^    perl "\$PROXY" --probe "\$@"$~    perl "$PROXY" --probe "$@" >/dev/null~'
 
 # ---------- proxy ----------
-p "2:" 's~my (\$cdev, \$csock, \$from, \$data, \$now) = @_;~&\n    $::last = $from;~' 's~MSG_DONTWAIT, \$p->{app})~MSG_DONTWAIT, $::last)~'
+p "1: answers" 's~udp_packet(\$taddr, \$tport,~udp_packet(inet_aton("10.99.1.1"), $tport,~'
+p "1: answers" 's~\$sum = 0xFFFF if \$sum == 0;~$sum = $sum == 1 ? 2 : 1;~'
+p "1b:" 's~\$sum = 0xFFFF if \$sum == 0;~~'
+p "1b:" 's~\$d .= "\\0" if length(\$d) % 2;~chop $d if length($d) % 2;~'
+p "2:" 's~my (\$cdev, \$from, \$data, \$now) = @_;~&\n    $::last = $from;~' 's~sockaddr_in(\$p->{app});~sockaddr_in($::last);~' 's~MSG_DONTWAIT, \$p->{app})~MSG_DONTWAIT, $::last)~'
+p "2b:" 's~udp_packet(\$taddr, \$tport,~udp_packet(($::first //= $taddr), $tport,~'
 p "3: badcrc" 's~return undef if crc32(~return undef if 0 \&\& crc32(~'
 p "3: answer" 's~unless (defined \$type \&\& \$type == TYPE_REQ) {~unless (defined $type) {~'
 p "4:" 's~return 0 if \$b->\[0\] < 1;~return 1;~'

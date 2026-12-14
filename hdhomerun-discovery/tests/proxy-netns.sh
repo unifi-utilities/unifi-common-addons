@@ -46,18 +46,19 @@ ns() {
 in_ns() { p=$1; shift; nsenter -t "$p" -n --preserve-credentials "$@"; }
 
 ip link set lo up
-ns; appA=$last_ns; ns; appB=$last_ns; ns; tuner=$last_ns
+ns; appA=$last_ns; ns; appB=$last_ns; ns; tuner=$last_ns; ns; tuner2=$last_ns
 sleep 0.3
-# br1: the client network (two apps). br3: the tuner network.
+# br1: the client network (two apps). br3: the tuner network (two tuners;
+# the second one runs only in test 2b).
 for n in 1 3; do
     ip link add br$n type bridge
     ip addr add 10.99.$n.1/24 dev br$n
     ip link set br$n up
 done
 i=0
-for p in $appA $appB $tuner; do
+for p in $appA $appB $tuner $tuner2; do
     i=$((i + 1))
-    case $p in "$tuner") br=br3; addr=10.99.3.100; gw=10.99.3.1 ;; "$appA") br=br1; addr=10.99.1.50; gw=10.99.1.1 ;; *) br=br1; addr=10.99.1.51; gw=10.99.1.1 ;; esac
+    case $p in "$tuner") br=br3; addr=10.99.3.100; gw=10.99.3.1 ;; "$tuner2") br=br3; addr=10.99.3.101; gw=10.99.3.1 ;; "$appA") br=br1; addr=10.99.1.50; gw=10.99.1.1 ;; *) br=br1; addr=10.99.1.51; gw=10.99.1.1 ;; esac
     ip link add h$i type veth peer name g$i
     ip link set g$i master $br
     ip link set g$i up
@@ -66,8 +67,8 @@ for p in $appA $appB $tuner; do
 done
 
 # The fake tuner: answers each discovery request with a discovery answer
-# (device ID 1234ABCD) and logs each request. TUNER_SPORT sets the port it
-# answers from (65001 like a real tuner).
+# (device ID 1234ABCD, or TUNER_ID) and logs each request. Its third argument
+# is the port it answers from (65001 like a real tuner).
 cat >"$tmp/hdhr.py" <<'PY'
 import socket, struct, sys, zlib
 def frame(t, payload):
@@ -92,14 +93,16 @@ def ok(d, t):
     return tt == t and len(d) == ln + 8 and struct.unpack("<I", d[-4:])[0] == zlib.crc32(d[:-4]) & 0xffffffff
 PY
 cat >"$tmp/tuner.py" <<'PY'
-import socket, sys
+import os, socket, sys
 sys.path.insert(0, sys.argv[1]); from hdhr import *
+own = bytes.fromhex(os.environ.get("TUNER_ID", "1234ABCD"))
 log, sport = sys.argv[2], int(sys.argv[3])
 junk = len(sys.argv) > 4   # answer with a packet that is not an answer
 r = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 r.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 r.bind(("0.0.0.0", 65001))
 w = r
+held = {}   # test 2: requests for AAAAAAAA and BBBBBBBB wait for each other
 if sport != 65001:
     w = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); w.bind(("0.0.0.0", sport))
 while True:
@@ -107,14 +110,18 @@ while True:
     open(log, "a").write("%s %d %s\n" % (src[0], src[1], "req" if ok(d, 2) else "other"))
     if ok(d, 2):
         a = asked_id(d)
-        # A wildcard request gets the tuner's own ID; a specific one is
-        # echoed, so that each app can tell its own answer.
+        # A wildcard request gets the tuner's own ID. A specific one is
+        # echoed, so that each app can tell its own answer. The tuner holds
+        # two of them and answers in reverse order, so that they overlap.
         if junk:
             w.sendto(frame(4, b"\x03\x01\x00"), src)
         elif a and a != b"\xff" * 4:
-            w.sendto(answer(a), src)
+            held[a] = src
+            if len(held) == 2:
+                for i in reversed(list(held)): w.sendto(answer(i), held[i])
+                held.clear()
         else:
-            w.sendto(answer(), src)
+            w.sendto(answer(own), src)
 PY
 # app.py LOG KIND COUNT [SOURCE]: send COUNT packets of KIND as broadcasts
 # from one socket (bound to SOURCE, an address of the app, if given), then log every answer for 3 s: "from-ip from-port valid".
@@ -159,14 +166,48 @@ lines() { if [ -f "$1" ]; then wc -l <"$1" | tr -d ' '; else echo 0; fi; }
 start_tuner
 start_proxy
 
-# 1. One request: one valid answer, from the gateway's address on br1.
+# 1. One request: one valid answer, from the tuner's own address. Channels
+# DVR apps connect to the sender of the answer, so the gateway's address
+# would send them to the gateway.
 app "$appA" "$tmp/a1" req 1
-if [ "$(grep -cx '10.99.1.1 65001 valid 1234ABCD' "$tmp/a1")" -eq 1 ] && [ "$(lines "$tmp/a1")" -eq 1 ]; then
-    pass "1: the app gets one valid answer from 10.99.1.1:65001"
+if [ "$(grep -cx '10.99.3.100 65001 valid 1234ABCD' "$tmp/a1")" -eq 1 ] && [ "$(lines "$tmp/a1")" -eq 1 ]; then
+    pass "1: the app gets one valid answer from the tuner's address 10.99.3.100:65001"
 else bad "1: answers: $(tr '\n' ';' <"$tmp/a1")"; fi
 if grep -qx '10.99.3.1 [0-9]* req' "$tmp/tuner.log"; then
     pass "1: the tuner gets the request from the gateway's address 10.99.3.1"
 else bad "1: tuner log: $(tr '\n' ';' <"$tmp/tuner.log")"; fi
+
+# 1b. The UDP checksum, on packets built by the proxy's own code: even and odd
+# lengths, and a sum of 0, which must be sent as 0xFFFF. The last one needs a
+# look at the packet: a receiver accepts 0, as "no checksum".
+{
+    echo 'use strict; use warnings; use Socket qw(:DEFAULT IPPROTO_UDP);'
+    sed -n '/^sub checksum {/,/^}/p; /^sub udp_packet {/,/^}/p' "$proxy"
+    cat <<'PL'
+my @a = (inet_aton('10.99.3.100'), 65001, inet_aton('10.99.1.50'), 40000);
+print unpack('H*', udp_packet(@a, $_)), "\n" for 'even', 'odd', "\xff" x 1459, "\xff" x 1460;
+for my $n (0 .. 0xFFFF) {
+    my $p = udp_packet(@a, pack('n', $n));
+    my $c = unpack('n', substr($p, 26, 2));
+    print unpack('H*', $p), "\n" if $c == 0 || $c == 0xFFFF;
+}
+PL
+} >"$tmp/sum.pl"
+cat >"$tmp/sum.py" <<'PY'
+import struct, sys
+rows = [bytes.fromhex(l) for l in sys.stdin.read().split()]
+def good(p):
+    u = p[20:]
+    d = p[12:20] + struct.pack("!HH", 17, len(u)) + u
+    d += b"\0" * (len(d) % 2)
+    s = sum(struct.unpack("!%dH" % (len(d) // 2), d))
+    while s >> 16: s = (s & 0xffff) + (s >> 16)
+    return s == 0xffff and u[6:8] != b"\0\0"
+print("ok" if len(rows) == 5 and all(map(good, rows)) else "bad %d %s" % (len(rows), [good(p) for p in rows]))
+PY
+out=$(perl "$tmp/sum.pl" 2>&1 | python3 "$tmp/sum.py" 2>&1) || true
+if [ "$out" = ok ]; then pass "1b: the UDP checksum is right for even and odd lengths, and 0 is sent as 0xFFFF"
+else bad "1b: checksum: $out"; fi
 
 # 2. Two apps at once: each gets only the answers to its own request.
 # Each app asks for its own device ID, which the fake tuner echoes, so a
@@ -174,9 +215,21 @@ else bad "1: tuner log: $(tr '\n' ';' <"$tmp/tuner.log")"; fi
 app "$appA" "$tmp/a2" reqA 1 & x=$!
 app "$appB" "$tmp/b2" reqB 1 & y=$!
 wait $x $y
-if [ "$(cat "$tmp/a2")" = "10.99.1.1 65001 valid AAAAAAAA" ] && [ "$(cat "$tmp/b2")" = "10.99.1.1 65001 valid BBBBBBBB" ]; then
+if [ "$(cat "$tmp/a2")" = "10.99.3.100 65001 valid AAAAAAAA" ] && [ "$(cat "$tmp/b2")" = "10.99.3.100 65001 valid BBBBBBBB" ]; then
     pass "2: two apps at once each get exactly their own answer"
 else bad "2: app A got [$(tr '\n' ';' <"$tmp/a2")], app B got [$(tr '\n' ';' <"$tmp/b2")]"; fi
+
+# 2b. Two tuners: each answer comes from the address of the tuner that sent it.
+: >"$tmp/tuner2.log"
+TUNER_ID=5678EF01 nsenter -t "$tuner2" -n --preserve-credentials python3 "$tmp/tuner.py" "$tmp" "$tmp/tuner2.log" 65001 &
+tuner2_pid=$!
+pids="$pids $tuner2_pid"
+sleep 0.5
+app "$appA" "$tmp/a2b" req 1
+if [ "$(sort "$tmp/a2b" | tr '\n' ';')" = "10.99.3.100 65001 valid 1234ABCD;10.99.3.101 65001 valid 5678EF01;" ]; then
+    pass "2b: with two tuners, each answer comes from its own tuner's address"
+else bad "2b: answers: $(tr '\n' ';' <"$tmp/a2b")"; fi
+kill "$tuner2_pid" 2>/dev/null || true; wait "$tuner2_pid" 2>/dev/null || true
 
 # 3. Packets that are not a whole discovery request reach no tuner.
 for kind in badcrc answer control; do

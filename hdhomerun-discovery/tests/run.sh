@@ -481,7 +481,7 @@ check "the unit starts the proxy with run" grep -qx 'ExecStart=/data/unifi-commo
 check "the unit runs the proxy as a throwaway user" grep -qx 'DynamicUser=yes' "$U"
 check "the unit allows CAP_NET_RAW and no other capability" grep -qx 'CapabilityBoundingSet=CAP_NET_RAW' "$U"
 refuse "the unit never names a User" grep -q '^User=' "$U"
-check "the unit gives the proxy CAP_NET_RAW (SO_BINDTODEVICE on Linux before 5.7)" grep -qx 'AmbientCapabilities=CAP_NET_RAW' "$U"
+check "the unit gives the proxy CAP_NET_RAW (a raw socket; SO_BINDTODEVICE on Linux before 5.7)" grep -qx 'AmbientCapabilities=CAP_NET_RAW' "$U"
 
 # ---------- install and uninstall ----------
 
