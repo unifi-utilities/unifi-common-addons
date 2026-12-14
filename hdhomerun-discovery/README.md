@@ -400,7 +400,7 @@ for two things:
 
 | Gateway | UniFi OS | Debian | Kernel | Test | Result |
 |---|---|---|---|---|---|
-| UDM Pro | 6.0.17 | 13 | 4.19 | HDHomeRun FLEX 4K on another VLAN; apps HDHomeRun (iOS, Apple TV), Jellyfin; discovery and live TV; reboot; network edit (no new bridge) | pass |
+| UDM Pro | 6.0.17 | 13 | 4.19 | HDHomeRun FLEX 4K on another VLAN; apps HDHomeRun (iOS, Apple TV), Jellyfin; discovery and live TV; reboot; firmware update to 6.0.19 (then live TV in HDHomeRun on Apple TV); network edit (no new bridge) | pass |
 | UDM Pro | 6.0.19 | 13 | 4.19 | Answers from the tuner's address: HDHomeRun FLEX 4K on another VLAN; apps HDHomeRun (iOS, Apple TV), Channels DVR (iOS, Tuner Sharing off), Jellyfin (iOS); discovery and live TV | pass |
 
 Off the gateway:
@@ -412,15 +412,17 @@ Off the gateway:
   namespaces (`unshare`), with a fake tuner. It needs unprivileged user namespaces:
   run it as a normal user on Debian, and with `sudo` on Ubuntu 24.04, which
   blocks them (CI runs it as root). It checks the
-  answer path, the sender of each answer, two apps at once, two tuners, packets that must be dropped, the rate
-  limit, `probe`, and the exit after a bridge is created again.
+  answer path, the sender of each answer, two apps at once, two tuners,
+  packets that must be dropped, the rate limit, `probe`, and the exit after
+  a bridge is created again.
 - `tests/mutate.sh` breaks the command and the proxy on purpose, one fault
   at a time, and checks that the tests catch each one.
 - `tests/debian.sh` runs `tests/run.sh` as root in Debian 11, 12, and 13
   containers, and compiles `proxy.pl` with only the `perl-base` package.
 
-Not tested yet: a reboot or a firmware update with this version, other gateway models, Debian 11 and 12
-on a gateway, and other HDHomeRun models and apps.
+Not tested yet: a reboot or a firmware update with this version, other
+gateway models, Debian 11 and 12 on a gateway, and other HDHomeRun models
+and apps.
 
 ## Compared with the archived `hdhomerun` script
 
