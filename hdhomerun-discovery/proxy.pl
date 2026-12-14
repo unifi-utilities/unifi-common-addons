@@ -4,7 +4,9 @@
 # An app on a client network sends a discovery request (UDP 65001) as a
 # broadcast. The proxy checks it, sends its own copy as a broadcast on each
 # tuner network, and sends each valid answer back to the app that asked.
-# It uses ordinary UDP sockets only, and runs as an unprivileged user.
+# The answer carries the tuner's own address as its sender, because some apps
+# (Channels DVR) connect to the sender. That takes a raw socket, for sending
+# only. The proxy runs as an unprivileged user with CAP_NET_RAW.
 #
 # Usage:
 #   proxy.pl --client IF [--client IF ...] --tuner IF [--tuner IF ...] [-d]
@@ -18,6 +20,7 @@ use IO::Select;
 
 use constant {
     PORT            => 65001,
+    IPPROTO_RAW     => 255,     # a raw socket that only sends, header included
     SO_BINDTODEVICE => 25,      # Linux on aarch64 and x86_64 (asm-generic)
     TYPE_REQ        => 0x0002,  # HDHOMERUN_TYPE_DISCOVER_REQ
     TYPE_RPY        => 0x0003,  # HDHOMERUN_TYPE_DISCOVER_RPY
@@ -157,6 +160,36 @@ sub bound_socket {    # bound_socket DEV PORT BROADCAST
     return $s;
 }
 
+# raw_socket DEV: a socket that sends whole IPv4 packets on DEV, and receives
+# nothing.
+sub raw_socket {
+    my ($dev) = @_;
+    socket(my $s, PF_INET, SOCK_RAW, IPPROTO_RAW) or die "raw socket: $!\n";
+    setsockopt($s, SOL_SOCKET, SO_BINDTODEVICE, pack('Z*', $dev)) or die "cannot bind to $dev: $!\n";
+    return $s;
+}
+
+# checksum DATA: the Internet checksum (RFC 1071).
+sub checksum {
+    my ($d) = @_;
+    $d .= "\0" if length($d) % 2;
+    my $sum = 0;
+    $sum += $_ for unpack('n*', $d);
+    $sum = ($sum & 0xFFFF) + ($sum >> 16) while $sum >> 16;
+    return ~$sum & 0xFFFF;
+}
+
+# udp_packet SRC SPORT DST DPORT DATA: an IPv4 UDP packet. SRC and DST are
+# packed addresses. The kernel fills in the IP ID and the IP checksum.
+sub udp_packet {
+    my ($src, $sport, $dst, $dport, $data) = @_;
+    my $len = 8 + length $data;
+    my $sum = checksum($src . $dst . pack('n n n n n n', IPPROTO_UDP, $len, $sport, $dport, $len, 0) . $data);
+    $sum = 0xFFFF if $sum == 0;    # in UDP, 0 means "no checksum"
+    return pack('C C n n n C C n a4 a4', 0x45, 0, 20 + $len, 0, 0, 64, IPPROTO_UDP, 0, $src, $dst)
+        . pack('n n n n', $sport, $dport, $len, $sum) . $data;
+}
+
 my $bcast = sockaddr_in(PORT, INADDR_BROADCAST);
 my %tnet;
 $tnet{$_} = nets($_) // [] for @tuners;
@@ -201,10 +234,11 @@ if ($probe) {
 # ---------- proxy ----------
 
 my $sel = IO::Select->new;
-my (%client_of, %pending, %idx, %bucket, %cnet);
+my (%client_of, %raw, %pending, %idx, %bucket, %cnet);
 for my $c (@clients) {
     my $s = bound_socket($c, PORT, 0);
-    $client_of{fileno $s} = [$c, $s];
+    $client_of{fileno $s} = $c;
+    $raw{$c} = raw_socket($c);
     $sel->add($s);
 }
 # The IPv4 networks of each app interface, read again every CHECK_EVERY
@@ -247,7 +281,7 @@ sub drop_pending {
 }
 
 sub on_request {
-    my ($cdev, $csock, $from, $data, $now) = @_;
+    my ($cdev, $from, $data, $now) = @_;
     my ($aport, $aaddr) = sockaddr_in($from);
     my $app = inet_ntoa($aaddr) . ":$aport";
     # Only a host on the app network that received the request may ask. A
@@ -283,7 +317,7 @@ sub on_request {
             close $s;
             next;
         }
-        $pending{fileno $s} = { sock => $s, tuner => $t, csock => $csock, app => $from, until => $now + WINDOW };
+        $pending{fileno $s} = { sock => $s, tuner => $t, client => $cdev, app => $from, until => $now + WINDOW };
         $sel->add($s);
         dbg("request from $app on $cdev -> $t");
     }
@@ -296,9 +330,11 @@ sub on_answer {
         dbg('drop from ' . inet_ntoa($taddr) . ":$tport on $p->{tuner}: not a discovery answer");
         return;
     }
-    send($p->{csock}, $data, MSG_DONTWAIT, $p->{app})
-        or warn_limited('answer', "cannot send an answer to an app: $!");
+    # The sender stays as it arrived. valid_answer checked that it is port
+    # 65001 at an address in the tuner network, not that it is a tuner.
     my ($aport, $aaddr) = sockaddr_in($p->{app});
+    send($raw{ $p->{client} }, udp_packet($taddr, $tport, $aaddr, $aport, $data), MSG_DONTWAIT, $p->{app})
+        or warn_limited('answer', "cannot send an answer to an app: $!");
     dbg('answer from ' . inet_ntoa($taddr) . ' -> ' . inet_ntoa($aaddr) . ":$aport");
 }
 
@@ -332,7 +368,7 @@ while (1) {
         my $from = recv($s, my $data, 2048, MSG_DONTWAIT);
         next unless defined $from && length $from;
         if (my $c = $client_of{fileno $s}) {
-            on_request($c->[0], $c->[1], $from, $data, time);
+            on_request($c, $from, $data, time);
         } elsif (my $p = $pending{fileno $s}) {
             on_answer($p, $from, $data);
         }

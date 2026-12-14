@@ -8,9 +8,9 @@ RequiresMountsFor=/data
 ConditionPathExists=/data/unifi-common-addons/hdhomerun-discovery/active
 
 [Service]
-# A throwaway user, not root. The proxy opens no raw socket, but Linux
-# before 5.7 needs CAP_NET_RAW to bind a socket to one interface
-# (SO_BINDTODEVICE). It gets that one capability and no other.
+# A throwaway user, not root. It gets one capability, CAP_NET_RAW, for two
+# things: a raw socket, to send each answer from the tuner's address, and
+# SO_BINDTODEVICE, to bind a socket to one interface (Linux before 5.7).
 DynamicUser=yes
 AmbientCapabilities=CAP_NET_RAW
 CapabilityBoundingSet=CAP_NET_RAW

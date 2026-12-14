@@ -157,6 +157,16 @@ tuner, failed.
   device. It should show a short block of JSON. If it does not, see
   [Let the apps reach the tuner](#let-the-apps-reach-the-tuner).
 
+**`probe` finds the tuner, but the app does not.** `probe` checks only the
+path between the tuner and the gateway. The answer to the app comes from
+the tuner's address, port 65001.
+
+- Check with `status` that the app's network is one of the app networks.
+- A firewall on the device with the app can drop the answer. Allow UDP from
+  the tuner's address, source port 65001.
+- If you restricted traffic from the gateway to the app network, allow the
+  same there. A NAT rule on that network must not change the sender.
+
 **`enable` or the unit fails.** `precheck` runs before each start, and its
 message names the cause:
 
@@ -218,6 +228,14 @@ hdhomerun-discovery enable
 
 `install` replaces the program files and keeps your config. `enable`
 checks the config and restarts the proxy, so the new version runs.
+
+The first version sent each answer to the app from the gateway's address.
+The proxy now sends it from the tuner's address. On a standard setup you
+change nothing. If a firewall on the app's device, or a rule between the
+gateway and the app network, allows only the gateway's address, the app can
+stop finding the tuner after the update. See
+[If something goes wrong](#if-something-goes-wrong), "`probe` finds the
+tuner, but the app does not".
 
 ## After a firmware update
 
@@ -332,9 +350,11 @@ the same time.
 4. Each tuner answers the gateway on that port. This is the answer that
    the new firewall rule allows. The proxy drops anything that is not a
    complete discovery answer from port 65001 on the tuner network.
-5. The proxy sends each answer to the app that asked, and to no other.
-6. The app reads the tuner's address from the answer, and connects to the
-   tuner directly.
+5. The proxy sends each answer to the app that asked, and to no other. The
+   sender of the answer is the tuner's own address and port, as if the
+   tuner had answered the app itself.
+6. The app takes the tuner's address from inside the answer or from its
+   sender (apps differ), and connects to the tuner directly.
 
 The proxy never sends a packet onto an app network except an answer to the
 app that asked, so it cannot cause a loop or a broadcast storm. It limits
@@ -344,9 +364,13 @@ at most 1024 app addresses, and only addresses in the app network can
 have one.
 
 The unit runs the proxy as a temporary user that systemd creates
-(`DynamicUser=yes`), not as root. The proxy opens no raw socket. It gets
-one capability, `CAP_NET_RAW`, because Linux before 5.7 needs it to bind a
-socket to one interface.
+(`DynamicUser=yes`), not as root. It gets one capability, `CAP_NET_RAW`,
+for two things:
+
+- To send an answer from the tuner's address, the proxy needs a raw socket.
+  It uses that socket only to send, only for an answer that passed the
+  checks in step 4, and only to the app that asked.
+- Linux before 5.7 needs the capability to bind a socket to one interface.
 
 ### Files on the gateway
 
@@ -362,20 +386,22 @@ socket to one interface.
 
 - **HDHomeRun only.** The proxy forwards HDHomeRun discovery requests and
   nothing else.
-- **The answer comes from the gateway's address.** The HDHR apps take
-  the tuner's address from inside the answer. An app that
-  uses the sender's address instead would try to reach the tuner through
-  the gateway, and fail.
 - **IPv4 only.**
-- **One firewall rule.** The tuner's answer to the gateway needs it (see
-  [Set up](#set-up), step 1).
+- **One firewall rule, on a standard setup.** The tuner's answer to the
+  gateway needs it (see [Set up](#set-up), step 1). If you restricted other
+  traffic, see [If something goes wrong](#if-something-goes-wrong).
+- **An MTU of 1488 or more on the app networks.** The normal 1500 is fine.
+  With less, the proxy cannot send the longest possible answers, and the
+  journal says "cannot send an answer to an app". Real answers are much
+  shorter.
 - The addon shares no file, unit, or directory with any other addon.
 
 ## Tested configurations
 
 | Gateway | UniFi OS | Debian | Kernel | Test | Result |
 |---|---|---|---|---|---|
-| UDM Pro | 6.0.17 | 13 | 4.19 | HDHomeRun FLEX 4K on another VLAN; apps HDHomeRun (iOS, Apple TV), Channels DVR, Jellyfin; discovery and live TV; reboot; network edit (no new bridge) | pass |
+| UDM Pro | 6.0.17 | 13 | 4.19 | HDHomeRun FLEX 4K on another VLAN; apps HDHomeRun (iOS, Apple TV), Jellyfin; discovery and live TV; reboot; firmware update to 6.0.19 (then live TV in HDHomeRun on Apple TV); network edit (no new bridge) | pass |
+| UDM Pro | 6.0.19 | 13 | 4.19 | Answers from the tuner's address: HDHomeRun FLEX 4K on another VLAN; apps HDHomeRun (iOS, Apple TV), Channels DVR (iOS, Tuner Sharing off), Jellyfin (iOS); discovery and live TV | pass |
 
 Off the gateway:
 
@@ -386,15 +412,17 @@ Off the gateway:
   namespaces (`unshare`), with a fake tuner. It needs unprivileged user namespaces:
   run it as a normal user on Debian, and with `sudo` on Ubuntu 24.04, which
   blocks them (CI runs it as root). It checks the
-  answer path, two apps at once, packets that must be dropped, the rate
-  limit, `probe`, and the exit after a bridge is created again.
+  answer path, the sender of each answer, two apps at once, two tuners,
+  packets that must be dropped, the rate limit, `probe`, and the exit after
+  a bridge is created again.
 - `tests/mutate.sh` breaks the command and the proxy on purpose, one fault
   at a time, and checks that the tests catch each one.
 - `tests/debian.sh` runs `tests/run.sh` as root in Debian 11, 12, and 13
   containers, and compiles `proxy.pl` with only the `perl-base` package.
 
-Not tested yet: a firmware update, other gateway models, Debian 11 and 12
-on a gateway, and other HDHomeRun models and apps.
+Not tested yet: a reboot or a firmware update with this version, other
+gateway models, Debian 11 and 12 on a gateway, and other HDHomeRun models
+and apps.
 
 ## Compared with the archived `hdhomerun` script
 
