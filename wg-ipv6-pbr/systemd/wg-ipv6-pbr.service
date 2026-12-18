@@ -1,0 +1,26 @@
+[Unit]
+Description=Route IPv6 through the UniFi WireGuard VPN Client
+Documentation=https://github.com/unifi-utilities/unifi-common-addons/tree/main/wg-ipv6-pbr
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+# Without /data the condition below skips the unit, and Restart= does not
+# apply to a skipped unit.
+RequiresMountsFor=/data
+ConditionPathExists=/data/unifi-common-addons/wg-ipv6-pbr/active
+
+[Service]
+# precheck checks the config and the gateway. A failure holds the addon
+# back until the next try. What an earlier run set up stays in place, so
+# the listed sources stay off the WAN meanwhile.
+ExecStartPre=/data/unifi-common-addons/wg-ipv6-pbr/wg-ipv6-pbr precheck
+ExecStart=/data/unifi-common-addons/wg-ipv6-pbr/wg-ipv6-pbr run
+Restart=always
+RestartSec=30
+# Routes, rules, firewall chains and the WireGuard peer need CAP_NET_ADMIN;
+# ip6tables needs CAP_NET_RAW.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

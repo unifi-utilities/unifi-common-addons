@@ -1,0 +1,755 @@
+#!/bin/sh
+# wg-ipv6-pbr: send the IPv6 traffic of chosen networks and clients through
+# a UniFi WireGuard VPN Client, which on its own routes only their IPv4.
+# Usage and design: README.md. Run "wg-ipv6-pbr help".
+set -eu
+umask 022
+
+PROG="wg-ipv6-pbr"
+# WG6PBR_ROOT prefixes every absolute path. Only the tests set it. On a
+# gateway it is empty.
+R="${WG6PBR_ROOT:-}"
+DATA="$R/data/unifi-common-addons/$PROG"
+CONF="$DATA/$PROG.conf"
+ACTIVE="$DATA/active"
+ONBOOT="$R/data/on_boot.d"
+ONBOOT_NAME="22-$PROG.sh"
+UNITS="$R/etc/systemd/system"
+UNIT_NAME="$PROG.service"
+SYSNET="$R/sys/class/net"
+PROCSYS="$R/proc/sys"
+# A link, so that the command works in any directory. /usr/local does not
+# survive a firmware update, so boot makes the link again.
+LINK="$R/usr/local/sbin/$PROG"
+# Runtime state. /run is empty after a reboot, and so are the kernel's
+# rules, routes and firewall chains that this state describes.
+RUN="$R/run/$PROG"
+LOCK="$RUN/lock"
+# Seconds to wait for another command to finish. Only the tests change it.
+LOCK_WAIT="${WG6PBR_LOCK_WAIT:-30}"
+FW_STATE="$RUN/fw"
+RULE_STATE="$RUN/rules"
+APPLIED="$RUN/applied"
+IFACE_CACHE="$RUN/iface"
+DOWN_FLAG="$RUN/down"
+
+CH_MARK=WG6PBR_MARK
+CH_MSS=WG6PBR_MSS
+CH_NAT=WG6PBR_NAT
+CH_FWD=WG6PBR_FWD
+CH_IN=WG6PBR_IN
+
+err() { printf '%s: ERROR: %s\n' "$PROG" "$*" >&2; }
+die() { err "$*"; exit 1; }
+note() { printf '%s: %s\n' "$PROG" "$*" >&2; }
+
+usage() {
+  cat <<'USAGE'
+Usage: wg-ipv6-pbr <command>
+
+Setup
+  install     Copy the addon to /data (if it is elsewhere). Install the boot
+              entry and the unit. Starts nothing.
+  enable      Check the config, then start the addon now and after each boot.
+  disable     Stop the addon and remove its rules, routes and firewall
+              chains. Keeps the config.
+  uninstall   Like disable, then remove the unit, the boot entry, and the
+              addon directory in /data.
+
+Read-only
+  status      Show the config, the tunnel, the rules, and the counters.
+  precheck    Check the config and this gateway. Changes nothing.
+
+Testing
+  apply       Check, then set everything up once. Nothing keeps it in place
+              afterwards: use enable for that.
+
+Called by systemd and by the boot entry
+  boot        Restore the unit. Start the addon if it is enabled.
+  run         Set everything up, then check and repair it every INTERVAL
+              seconds, in the foreground.
+USAGE
+}
+
+# ---------- files ----------
+
+# put MODE SRC DST: copy only when the content differs. Returns 0 when it
+# wrote DST and 1 when DST was already the same. A failed write stops the
+# script. DST is replaced only by a whole copy.
+put() {
+  [ ! -L "$3" ] || die "$3 is a symlink; not replacing it"
+  [ ! -d "$3" ] || die "$3 is a directory; not replacing it"
+  if [ -f "$3" ] && cmp -s "$2" "$3"; then
+    chmod "$1" "$3" || die "cannot chmod $3"
+    return 1
+  fi
+  mkdir -p "$(dirname "$3")" || die "cannot create the directory of $3"
+  tmp="$3.new.$$"
+  if ! { cp "$2" "$tmp" && chmod "$1" "$tmp" && mv -f "$tmp" "$3"; }; then
+    rm -f "$tmp"
+    die "cannot write $3"
+  fi
+}
+
+# lock: let one changing command, or one pass of run, work at a time. The
+# lock ends when the (sub)shell that took it exits.
+lock() {
+  mkdir -p "$RUN" || die "cannot create $RUN"
+  exec 9>"$LOCK" || die "cannot open $LOCK"
+  flock -w "$LOCK_WAIT" 9 || die "another $PROG command is running (lock $LOCK)"
+}
+
+no_args() {
+  c=$1
+  shift
+  [ $# -eq 0 ] || die "$c takes no arguments (got: $*)"
+}
+
+# need_home: the addon home and the active mark are not symlinks.
+need_home() {
+  [ ! -L "$DATA" ] || die "$DATA is a symlink"
+  [ ! -L "$ACTIVE" ] || die "$ACTIVE is a symlink"
+}
+
+# hash TEXT: a checksum, to tell whether a generated text changed.
+hash() { printf '%s' "$1" | cksum; }
+
+# ---------- config ----------
+
+set_defaults() {
+  WG_IFACE='' WG_ADDR4='' WG_ADDR6='' SRC_IFACES='' SRC_MACS='' DST_PREFIXES=''
+  BYPASS_TABLES='main' NAT66=1 FILTER=1 KILL_SWITCH=1
+  TABLE=1601 PREF=90 FWMARK=0x40000000 INTERVAL=10
+}
+
+# parse_conf: read the config over the defaults. The file is data, not
+# shell: KEY=VALUE lines, one pair of double quotes allowed around VALUE.
+# Addresses and MACs are folded to lower case, as the kernel prints them.
+parse_conf() {
+  set_defaults
+  [ -f "$CONF" ] || {
+    err "no config at $CONF. Copy $DATA/$PROG.conf.example to $CONF and edit it."
+    return 1
+  }
+  seen=
+  while IFS= read -r line || [ -n "$line" ]; do
+    case $line in '' | '#'*) continue ;; esac
+    key=${line%%=*}
+    val=${line#*=}
+    [ "$key" != "$line" ] || { err "$CONF: line is not KEY=VALUE: $line"; return 1; }
+    val=${val#\"}
+    val=${val%\"}
+    case " $seen " in *" $key "*) err "$CONF: $key is set twice"; return 1 ;; esac
+    seen="$seen $key"
+    case $key in
+      WG_IFACE) WG_IFACE=$val ;;
+      WG_ADDR4) WG_ADDR4=$val ;;
+      WG_ADDR6) WG_ADDR6=$(printf '%s' "$val" | tr 'A-F' 'a-f') ;;
+      SRC_IFACES) SRC_IFACES=$val ;;
+      SRC_MACS) SRC_MACS=$(printf '%s' "$val" | tr 'A-F' 'a-f') ;;
+      DST_PREFIXES) DST_PREFIXES=$(printf '%s' "$val" | tr 'A-F' 'a-f') ;;
+      BYPASS_TABLES) BYPASS_TABLES=$val ;;
+      NAT66) NAT66=$val ;;
+      FILTER) FILTER=$val ;;
+      KILL_SWITCH) KILL_SWITCH=$val ;;
+      TABLE) TABLE=$val ;;
+      PREF) PREF=$val ;;
+      FWMARK) FWMARK=$val ;;
+      INTERVAL) INTERVAL=$val ;;
+      *) err "$CONF: unknown key $key"; return 1 ;;
+    esac
+  done <"$CONF"
+}
+
+# is_uint: a decimal number without leading zeros. ip and the shell read a
+# leading 0 as octal, so "010" would mean 8.
+is_uint() {
+  case $1 in '' | *[!0-9]* | 0?*) return 1 ;; esac
+  [ "${#1}" -le 10 ]
+}
+is_name() {
+  case $1 in '' | *[!A-Za-z0-9_.@-]*) return 1 ;; esac
+  [ "${#1}" -le 15 ]
+}
+is_ipv4() {
+  case $1 in '' | *[!0-9.]* | .* | *. | *..*) return 1 ;; esac
+  [ "$(printf '%s\n' "$1" | awk -F. 'NF == 4 && $1 < 256 && $2 < 256 && $3 < 256 && $4 < 256 { print "ok" }')" = ok ]
+}
+is_ipv6() {
+  case $1 in *:*) ;; *) return 1 ;; esac
+  case $1 in *[!0-9a-f:]* | *:::*) return 1 ;; esac
+  [ "${#1}" -le 39 ]
+}
+is_prefix6() {
+  case $1 in */*) ;; *) return 1 ;; esac
+  is_ipv6 "${1%/*}" || return 1
+  is_uint "${1#*/}" && [ "${1#*/}" -le 128 ]
+}
+is_mac() {
+  case $1 in
+    [0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]) return 0 ;;
+  esac
+  return 1
+}
+is_flag() { case $2 in 0 | 1) return 0 ;; esac; err "$1 must be 0 or 1, got '$2'"; return 1; }
+
+# check_list KEY CHECK VALUES: every word passes CHECK, and none is listed
+# twice.
+check_list() {
+  _seen=
+  set -f
+  for _w in $3; do
+    "$2" "$_w" || { set +f; err "$1: '$_w' is not valid"; return 1; }
+    case " $_seen " in *" $_w "*) set +f; err "$1: '$_w' is listed twice"; return 1 ;; esac
+    _seen="$_seen $_w"
+  done
+  set +f
+}
+
+check_values() {
+  is_flag NAT66 "$NAT66" || return 1
+  is_flag FILTER "$FILTER" || return 1
+  is_flag KILL_SWITCH "$KILL_SWITCH" || return 1
+  if [ -n "$WG_IFACE" ]; then
+    is_name "$WG_IFACE" || { err "WG_IFACE: '$WG_IFACE' is not an interface name"; return 1; }
+  else
+    is_ipv4 "$WG_ADDR4" || { err "set WG_IFACE, or WG_ADDR4 to the tunnel's IPv4 address (got '$WG_ADDR4')"; return 1; }
+  fi
+  if [ -n "$WG_ADDR6" ]; then
+    is_ipv6 "$WG_ADDR6" || { err "WG_ADDR6: '$WG_ADDR6' is not an IPv6 address (no /length)"; return 1; }
+  elif [ "$NAT66" = 1 ]; then
+    err "NAT66=1 needs WG_ADDR6, the tunnel's IPv6 address"
+    return 1
+  fi
+  check_list SRC_IFACES is_name "$SRC_IFACES" || return 1
+  check_list SRC_MACS is_mac "$SRC_MACS" || return 1
+  [ -n "$SRC_IFACES$SRC_MACS" ] || { err "set SRC_IFACES, SRC_MACS, or both"; return 1; }
+  check_list DST_PREFIXES is_prefix6 "$DST_PREFIXES" || return 1
+  check_list BYPASS_TABLES is_name "$BYPASS_TABLES" || return 1
+  [ -n "$BYPASS_TABLES" ] || { err "BYPASS_TABLES is empty; it needs at least main"; return 1; }
+  is_uint "$TABLE" && [ "$TABLE" -ge 1 ] && [ "$TABLE" -le 4294967294 ] &&
+    [ "$TABLE" -ne 253 ] && [ "$TABLE" -ne 254 ] && [ "$TABLE" -ne 255 ] ||
+    { err "TABLE must be a number from 1 to 4294967294, not 253 to 255 (got '$TABLE')"; return 1; }
+  is_uint "$PREF" && [ "$PREF" -ge 1 ] && [ "$PREF" -le 32765 ] ||
+    { err "PREF must be a number from 1 to 32765 (got '$PREF')"; return 1; }
+  is_uint "$INTERVAL" && [ "$INTERVAL" -ge 2 ] && [ "$INTERVAL" -le 3600 ] ||
+    { err "INTERVAL must be a number of seconds from 2 to 3600 (got '$INTERVAL')"; return 1; }
+  case $FWMARK in
+    0x*) case ${FWMARK#0x} in '' | *[!0-9a-fA-F]*) _bad=1 ;; *) _bad=0 ;; esac ;;
+    *) if is_uint "$FWMARK"; then _bad=0; else _bad=1; fi ;;
+  esac
+  [ "$_bad" -eq 0 ] && [ "${#FWMARK}" -le 10 ] && [ $((FWMARK)) -gt 0 ] && [ $((FWMARK)) -le 4294967295 ] ||
+    { err "FWMARK must be a number from 0x1 to 0xffffffff (got '$FWMARK')"; return 1; }
+  FWMARK=$(printf '0x%x' "$((FWMARK))")
+  MARK="$FWMARK/$FWMARK"
+}
+
+# ---------- the gateway ----------
+
+# find_iface: the tunnel interface, by name or by its IPv4 address. Prints
+# nothing when it is not there.
+find_iface() {
+  if [ -n "$WG_IFACE" ]; then
+    [ ! -d "$SYSNET/$WG_IFACE" ] || echo "$WG_IFACE"
+    return 0
+  fi
+  ip -o -4 addr show 2>/dev/null | awk -v a="$WG_ADDR4" '{ split($4, p, "/"); if (p[1] == a) { print $2; exit } }'
+}
+
+# resolve_iface: like find_iface, but while the tunnel is down it prints the
+# last name seen, so that the firewall chains can keep naming it.
+resolve_iface() {
+  _i=$(find_iface)
+  if [ -n "$_i" ]; then
+    [ "$(cat "$IFACE_CACHE" 2>/dev/null)" = "$_i" ] || echo "$_i" >"$IFACE_CACHE"
+    echo "$_i"
+  elif [ -n "$WG_IFACE" ]; then
+    echo "$WG_IFACE"
+  elif [ -f "$IFACE_CACHE" ]; then
+    cat "$IFACE_CACHE"
+  fi
+}
+
+# rules_at_prefs: every IPv6 rule at PREF and PREF+1, ours or not.
+rules_at_prefs() {
+  ip -6 rule show | awk -v a="$PREF:" -v b="$((PREF + 1)):" '$1 == a || $1 == b'
+}
+
+# our_lines: from rules on stdin, keep the ones this addon makes: they look
+# up TABLE, or another table with suppress_prefixlength 0.
+our_lines() {
+  awk -v t="$TABLE" '{ l = " " $0 " "; gsub(/\t/, " ", l) }
+    index(l, " lookup " t " ") || index(l, " suppress_prefixlength 0 ")'
+}
+
+# check_system: the parts that depend on this gateway.
+check_system() {
+  for b in ip ip6tables ip6tables-restore wg flock cksum awk; do
+    command -v "$b" >/dev/null 2>&1 || { err "$b is missing"; return 1; }
+  done
+  wans=$(ip -6 route show table all 2>/dev/null |
+    awk '$1 == "default" { for (i = 1; i < NF; i++) if ($i == "dev") print $(i + 1) }' | sort -u | tr '\n' ' ')
+  wg=$(find_iface)
+  set -f
+  for d in $SRC_IFACES; do
+    [ -d "$SYSNET/$d" ] || { set +f; err "SRC_IFACES: interface $d does not exist"; return 1; }
+    [ "$d" != "$wg" ] || { set +f; err "SRC_IFACES: $d is the tunnel itself"; return 1; }
+    case " $wans " in *" $d "*)
+      [ "$d" = "$wg" ] || { set +f; err "SRC_IFACES: $d holds an IPv6 default route, so it faces the internet; list LAN networks only"; return 1; } ;;
+    esac
+  done
+  set +f
+  if [ -n "$wg" ]; then
+    wg show "$wg" >/dev/null 2>&1 || { err "$wg is not a WireGuard interface"; return 1; }
+  else
+    note "WARNING: the tunnel (${WG_IFACE:-the interface with $WG_ADDR4}) is not up. IPv6 from the listed sources is dropped until it is."
+  fi
+  # UniFi OS moves the main table to its own priority and puts every
+  # WAN, VPN and failover rule after it. Ours must come first.
+  main_pref=$(ip -6 rule show | awk '$2 == "from" && $3 == "all" && $4 == "lookup" && $5 == "main" && NF == 5 { sub(":", "", $1); print $1; exit }')
+  if [ -n "$main_pref" ] && [ $((PREF + 1)) -ge "$main_pref" ]; then
+    err "PREF $PREF: the rules need priorities $PREF and $((PREF + 1)), below $main_pref, where this gateway looks up its main table"
+    return 1
+  fi
+  foreign=$(rules_at_prefs | awk -v t="$TABLE" '{ l = " " $0 " "; gsub(/\t/, " ", l) }
+    !(index(l, " lookup " t " ") || index(l, " suppress_prefixlength 0 "))')
+  [ -z "$foreign" ] || { err "PREF $PREF: another rule uses priority $PREF or $((PREF + 1)): $foreign. Choose another PREF."; return 1; }
+  foreign=$(ip -6 route show table "$TABLE" 2>/dev/null | awk '
+    !(($1 == "default" && $2 == "dev" && / metric 1 /) || ($1 == "blackhole" && $2 == "default" && / metric 4096 /))')
+  [ -z "$foreign" ] || { err "TABLE $TABLE already holds other routes: $foreign. Choose another TABLE."; return 1; }
+  # The mark must not share a bit with a mark that another rule matches:
+  # UniFi OS picks the WAN or VPN by mark (mask 0x3ffe0000 on a UDM SE).
+  if [ -n "$SRC_MACS" ]; then
+    for m in $({ ip -4 rule show; ip -6 rule show; } 2>/dev/null |
+      awk -v a="$PREF:" -v b="$((PREF + 1)):" '$1 != a && $1 != b { for (i = 1; i < NF; i++) if ($i == "fwmark") print $(i + 1) }'); do
+      case $m in */*) mk=${m#*/} ;; *) mk=0xffffffff ;; esac
+      case $mk in 0x[0-9a-fA-F]* | [0-9]*) ;; *) continue ;; esac
+      [ $((mk & FWMARK)) -eq 0 ] || { err "FWMARK $FWMARK shares a bit with another rule's fwmark $m. Choose another bit, such as 0x40000000."; return 1; }
+    done
+  fi
+}
+
+cmd_precheck() {
+  no_args precheck "$@"
+  need_home
+  parse_conf || return 1
+  check_values || return 1
+  check_system || return 1
+}
+
+# ---------- what the addon sets up ----------
+
+# setup_wg IFACE: UniFi OS can leave out the IPv6 half of a dual-stack
+# config. Put it back: IPv6 on, the address, and ::/0 for the peer that
+# carries the IPv4 default.
+setup_wg() {
+  _w=$1
+  _f="$PROCSYS/net/ipv6/conf/$_w/disable_ipv6"
+  if [ -f "$_f" ] && [ "$(cat "$_f")" != 0 ]; then
+    echo 0 >"$_f" || die "cannot turn on IPv6 on $_w"
+    note "turned on IPv6 on $_w"
+  fi
+  if [ -n "$WG_ADDR6" ] && ! ip -6 addr show dev "$_w" | grep -q " $WG_ADDR6/"; then
+    ip -6 addr add "$WG_ADDR6/128" dev "$_w" nodad || die "cannot add $WG_ADDR6/128 to $_w"
+    note "added $WG_ADDR6/128 to $_w"
+  fi
+  wg show "$_w" allowed-ips | while read -r _peer _ips; do
+    case " $_ips " in *" 0.0.0.0/0 "*) ;; *) continue ;; esac
+    case " $_ips " in *" ::/0 "*) continue ;; esac
+    _list=$(printf '%s ::/0' "$_ips" | tr ' ' ',')
+    wg set "$_w" peer "$_peer" allowed-ips "$_list" || die "cannot add ::/0 to the allowed IPs on $_w"
+    note "added ::/0 to the allowed IPs on $_w"
+  done
+}
+
+# desired_rules: one line per rule, "<pref> <ip rule arguments>". The PREF
+# rules look up BYPASS_TABLES with their default route ignored, so that
+# traffic to the gateway, the other networks, and static or site-to-site
+# routes stays where it is. Only what is left reaches TABLE at PREF+1.
+desired_rules() {
+  set -f
+  for i in $SRC_IFACES; do
+    for t in $BYPASS_TABLES; do echo "$PREF iif $i lookup $t suppress_prefixlength 0"; done
+    if [ -n "$DST_PREFIXES" ]; then
+      for d in $DST_PREFIXES; do echo "$((PREF + 1)) iif $i to $d lookup $TABLE"; done
+    else
+      echo "$((PREF + 1)) iif $i lookup $TABLE"
+    fi
+  done
+  if [ -n "$SRC_MACS" ]; then
+    for t in $BYPASS_TABLES; do echo "$PREF fwmark $MARK lookup $t suppress_prefixlength 0"; done
+    echo "$((PREF + 1)) fwmark $MARK lookup $TABLE"
+  fi
+  set +f
+}
+
+# del_our_rules: delete the rules at PREF and PREF+1 that this addon made,
+# each by its full description, so that a rule of someone else at the same
+# priority stays.
+del_our_rules() {
+  rules_at_prefs | our_lines | while IFS= read -r _line; do
+    _p=${_line%%:*}
+    _spec=$(printf '%s\n' "${_line#*:}" | sed 's/\[[a-z]*\]//g')
+    # shellcheck disable=SC2086 # the description is split into arguments
+    ip -6 rule del pref "$_p" $_spec 2>/dev/null || note "could not delete the rule: $_line"
+  done
+}
+
+# sync_rules: in sync when the config is unchanged and the kernel shows the
+# same rules at our priorities as right after the last write. The kernel's
+# own text is compared, so the check never depends on how ip prints a rule.
+sync_rules() {
+  _want=$(desired_rules)
+  _h=$(hash "$_want")
+  if [ -f "$RULE_STATE" ] && [ "$(cat "$RULE_STATE")" = "$(printf '%s\n%s' "$_h" "$(rules_at_prefs)")" ]; then
+    return 0
+  fi
+  del_our_rules
+  printf '%s\n' "$_want" | while read -r _p _spec; do
+    [ -n "$_p" ] || continue
+    # shellcheck disable=SC2086 # the description is split into arguments
+    ip -6 rule add $_spec pref "$_p" || die "cannot add the rule: ip -6 rule add $_spec pref $_p"
+  done
+  printf '%s\n%s' "$_h" "$(rules_at_prefs)" >"$RULE_STATE"
+  note "rules set at priorities $PREF and $((PREF + 1))"
+}
+
+set_routes() {
+  if [ "$KILL_SWITCH" = 1 ]; then
+    ip -6 route replace blackhole default table "$TABLE" metric 4096
+  else
+    ip -6 route del blackhole default table "$TABLE" metric 4096 2>/dev/null || true
+  fi
+  [ "$2" -eq 0 ] || ip -6 route replace default dev "$1" table "$TABLE" metric 1
+}
+
+# build_fw IFACE PRESENT: the input for ip6tables-restore --noflush. A
+# chain named in it is emptied and filled again, and each table is written
+# in one step, so a rewrite never leaves a moment without the rules.
+build_fw() {
+  echo "*mangle"
+  echo ":$CH_MARK - [0:0]"
+  set -f
+  for m in $SRC_MACS; do
+    if [ -n "$DST_PREFIXES" ]; then
+      for d in $DST_PREFIXES; do echo "-A $CH_MARK -d $d -m mac --mac-source $m -j MARK --set-xmark $MARK"; done
+    else
+      echo "-A $CH_MARK -m mac --mac-source $m -j MARK --set-xmark $MARK"
+    fi
+  done
+  if [ -n "$1" ]; then
+    _mss=1360
+    [ "$2" -eq 0 ] || _mss=$(($(cat "$SYSNET/$1/mtu") - 60))
+    echo ":$CH_MSS - [0:0]"
+    echo "-A $CH_MSS -o $1 -p tcp -m tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss $_mss"
+    echo "-A $CH_MSS -i $1 -p tcp -m tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss $_mss"
+  fi
+  echo "COMMIT"
+  if [ -n "$1" ]; then
+    echo "*nat"
+    echo ":$CH_NAT - [0:0]"
+    [ "$NAT66" = 0 ] || echo "-A $CH_NAT -o $1 -j SNAT --to-source $WG_ADDR6"
+    echo "COMMIT"
+    echo "*filter"
+    echo ":$CH_FWD - [0:0]"
+    echo ":$CH_IN - [0:0]"
+    if [ "$FILTER" = 1 ]; then
+      for i in $SRC_IFACES; do echo "-A $CH_FWD -i $i -o $1 -j ACCEPT"; done
+      [ -z "$SRC_MACS" ] || echo "-A $CH_FWD -o $1 -m mark --mark $MARK -j ACCEPT"
+      echo "-A $CH_FWD -i $1 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT"
+      echo "-A $CH_FWD -i $1 -j DROP"
+      echo "-A $CH_IN -i $1 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT"
+      echo "-A $CH_IN -i $1 -j DROP"
+    fi
+    echo "COMMIT"
+  fi
+  set +f
+}
+
+# fw_in_sync TEXT: TEXT was written last, and every chain in it still has
+# as many rules as TEXT gives it. That catches UniFi OS removing or
+# emptying a chain when it provisions.
+fw_in_sync() {
+  [ -f "$FW_STATE" ] && [ "$(cat "$FW_STATE")" = "$(hash "$1")" ] || return 1
+  printf '%s\n' "$1" | awk '
+    /^\*/ { t = substr($0, 2) }
+    /^:/ { n[t " " substr($1, 2)] += 0 }
+    /^-A/ { n[t " " $2]++ }
+    END { for (k in n) print k, n[k] }' | {
+    while read -r _t _c _n; do
+      _out=$(ip6tables -w -t "$_t" -S "$_c" 2>/dev/null) || exit 1
+      [ "$(printf '%s\n' "$_out" | grep -c '^-A')" = "$_n" ] || exit 1
+    done
+  }
+}
+
+# hook TABLE PARENT CHAIN: make the jump to CHAIN rule 1 of PARENT. The new
+# jump goes in first and the old copies go after, so there is never a
+# moment without one.
+hook() {
+  ip6tables -w -t "$1" -S "$3" >/dev/null 2>&1 || return 0
+  if [ "$(ip6tables -w -t "$1" -S "$2" | sed -n 2p)" != "-A $2 -j $3" ]; then
+    ip6tables -w -t "$1" -I "$2" 1 -j "$3"
+  fi
+  for _n in $(ip6tables -w -t "$1" -L "$2" --line-numbers -n | awk -v c="$3" '$2 == c && $1 > 1 { print $1 }' | sort -rn); do
+    ip6tables -w -t "$1" -D "$2" "$_n"
+  done
+}
+
+unhook() {
+  while ip6tables -w -t "$1" -D "$2" -j "$3" 2>/dev/null; do :; done
+  ip6tables -w -t "$1" -F "$3" 2>/dev/null || true
+  ip6tables -w -t "$1" -X "$3" 2>/dev/null || true
+}
+
+# do_apply: one pass. Check what is there, and write only what is missing
+# or changed. Silent when nothing changed. The caller holds the lock.
+do_apply() {
+  mkdir -p "$RUN"
+  wg=$(resolve_iface)
+  present=0
+  if [ -n "$wg" ] && [ -d "$SYSNET/$wg" ]; then present=1; fi
+  [ "$present" -eq 0 ] || setup_wg "$wg"
+
+  # The firewall first, so that NAT and the filter are in place before
+  # any traffic is sent into the tunnel.
+  fw=$(build_fw "$wg" "$present")
+  if ! fw_in_sync "$fw"; then
+    if ! printf '%s\n' "$fw" | ip6tables-restore -w --noflush; then
+      rm -f "$FW_STATE"
+      die "ip6tables-restore failed"
+    fi
+    hash "$fw" >"$FW_STATE"
+    note "firewall chains written${wg:+ for $wg}"
+  fi
+  # The marks last, once the rest is in place.
+  hook nat POSTROUTING "$CH_NAT"
+  hook filter FORWARD "$CH_FWD"
+  hook filter INPUT "$CH_IN"
+  hook mangle FORWARD "$CH_MSS"
+  hook mangle PREROUTING "$CH_MARK"
+
+  echo "$PREF $TABLE" >"$APPLIED"
+  set_routes "$wg" "$present"
+  sync_rules
+
+  if [ "$present" -eq 1 ]; then
+    if [ -e "$DOWN_FLAG" ]; then
+      rm -f "$DOWN_FLAG"
+      note "tunnel $wg is up; IPv6 goes through it again"
+    fi
+  elif [ ! -e "$DOWN_FLAG" ]; then
+    : >"$DOWN_FLAG"
+    if [ "$KILL_SWITCH" = 1 ]; then
+      note "the tunnel is not up; IPv6 from the listed sources is dropped until it is"
+    else
+      note "the tunnel is not up; IPv6 from the listed sources goes out the WAN (KILL_SWITCH=0)"
+    fi
+  fi
+}
+
+# unapply: remove what do_apply set up. Uses the priorities and table of
+# the last apply in this boot; without one there is nothing to remove.
+unapply() {
+  if [ -f "$APPLIED" ]; then
+    read -r PREF TABLE <"$APPLIED" || true
+    if ! is_uint "$PREF" || ! is_uint "$TABLE"; then
+      die "$APPLIED is damaged; remove the rules by hand (see README)"
+    fi
+    del_our_rules
+    ip -6 route del default table "$TABLE" metric 1 2>/dev/null || true
+    ip -6 route del blackhole default table "$TABLE" metric 4096 2>/dev/null || true
+  fi
+  unhook mangle PREROUTING "$CH_MARK"
+  unhook mangle FORWARD "$CH_MSS"
+  unhook filter INPUT "$CH_IN"
+  unhook filter FORWARD "$CH_FWD"
+  unhook nat POSTROUTING "$CH_NAT"
+  rm -f "$FW_STATE" "$RULE_STATE" "$APPLIED" "$IFACE_CACHE" "$DOWN_FLAG"
+}
+
+# ---------- units ----------
+
+reload() { systemctl daemon-reload; }
+
+# install_unit: restore the unit file. /data survives a firmware update and
+# /etc/systemd/system does not. Returns 0 when the file changed.
+install_unit() {
+  [ -f "$DATA/systemd/$UNIT_NAME" ] || die "missing $DATA/systemd/$UNIT_NAME"
+  put 0644 "$DATA/systemd/$UNIT_NAME" "$UNITS/$UNIT_NAME"
+}
+
+# install_link: point $LINK at the command. Leaves a file that is not a
+# link alone: it is not ours.
+install_link() {
+  if [ -e "$LINK" ] && [ ! -L "$LINK" ]; then
+    note "$LINK exists and is not a link; left as it is"
+    return 0
+  fi
+  [ "$(readlink "$LINK" 2>/dev/null)" != "$DATA/$PROG" ] || return 0
+  mkdir -p "$(dirname "$LINK")" && ln -sfn "$DATA/$PROG" "$LINK" ||
+    note "cannot create $LINK; run $DATA/$PROG instead"
+}
+
+install_onboot() {
+  [ -f "$DATA/on_boot.d/$ONBOOT_NAME" ] || die "missing $DATA/on_boot.d/$ONBOOT_NAME"
+  put 0755 "$DATA/on_boot.d/$ONBOOT_NAME" "$ONBOOT/$ONBOOT_NAME" || true
+}
+
+# ---------- commands ----------
+
+cmd_install() {
+  no_args install "$@"
+  # The directory of the real script: $0 can be the link in $LINK.
+  self=$(cd "$(dirname "$(readlink -f "$0")")" && pwd -P)
+  # Check the copy before the first write, so that an incomplete copy
+  # changes nothing.
+  for f in "$self/$PROG" "$self/$PROG.conf.example" "$self/systemd/$UNIT_NAME" "$self/on_boot.d/$ONBOOT_NAME"; do
+    [ -f "$f" ] || die "missing $f; run install from a full copy of the addon. Nothing changed."
+  done
+  lock
+  need_home
+  mkdir -p "$DATA"
+  here=$(cd "$DATA" && pwd -P)
+  if [ "$self" != "$here" ]; then
+    put 0755 "$self/$PROG" "$DATA/$PROG" || true
+    put 0644 "$self/$PROG.conf.example" "$DATA/$PROG.conf.example" || true
+    put 0644 "$self/systemd/$UNIT_NAME" "$DATA/systemd/$UNIT_NAME" || true
+    put 0755 "$self/on_boot.d/$ONBOOT_NAME" "$DATA/on_boot.d/$ONBOOT_NAME" || true
+  fi
+  install_onboot
+  install_link
+  if install_unit; then reload; fi
+  if [ -f "$CONF" ]; then
+    note "installed. The config is kept. To use the new version: $PROG enable"
+  else
+    note "installed. Next: cp '$DATA/$PROG.conf.example' '$CONF', edit it, then: $PROG enable"
+  fi
+}
+
+cmd_boot() {
+  no_args boot "$@"
+  lock
+  need_home
+  [ ! -d "$DATA" ] || install_link
+  if [ -d "$DATA" ] && install_unit; then reload; fi
+  if [ -f "$ACTIVE" ]; then
+    # --no-block: the boot entry must not wait for the addon.
+    systemctl start --no-block "$UNIT_NAME" || note "could not start $UNIT_NAME"
+  fi
+}
+
+cmd_enable() {
+  no_args enable "$@"
+  lock
+  cmd_precheck || die "not enabling"
+  : >"$ACTIVE"
+  systemctl restart "$UNIT_NAME"
+  note "enabled. Check it with: $PROG status"
+}
+
+cmd_disable() {
+  no_args disable "$@"
+  lock
+  need_home
+  # If the stop fails the loop may still run and put everything back, so
+  # keep the active mark and change nothing.
+  systemctl stop "$UNIT_NAME" || die "could not stop $UNIT_NAME; it stays enabled"
+  unapply
+  rm -f "$ACTIVE"
+  note "disabled (config kept). IPv6 from the listed sources follows UniFi's own routing again."
+}
+
+cmd_apply() {
+  no_args apply "$@"
+  cmd_precheck || die "nothing changed"
+  lock
+  do_apply
+}
+
+cmd_run() {
+  no_args run "$@"
+  need_home
+  parse_conf || exit 1
+  check_values || exit 1
+  note "checking every ${INTERVAL}s"
+  while :; do
+    set +e
+    (
+      set -e
+      lock
+      do_apply
+    )
+    rc=$?
+    set -e
+    [ "$rc" -eq 0 ] || note "this pass failed; trying again in ${INTERVAL}s"
+    sleep "$INTERVAL"
+  done
+}
+
+cmd_status() {
+  no_args status "$@"
+  echo "home:       $DATA"
+  [ -f "$ONBOOT/$ONBOOT_NAME" ] && b=present || b=missing
+  echo "boot entry: $b"
+  [ -f "$UNITS/$UNIT_NAME" ] && b=present || b=missing
+  echo "unit:       $b"
+  [ -f "$ACTIVE" ] && e=enabled || e=disabled
+  s=$(systemctl is-active "$UNIT_NAME" 2>/dev/null) || true
+  echo "addon:      $e, unit ${s:-unknown}"
+  if ! { parse_conf && check_values; } 2>/dev/null; then
+    echo "config:     missing or not valid ($CONF); run: $PROG precheck"
+    return 0
+  fi
+  echo "sources:    ${SRC_IFACES:-} ${SRC_MACS:-}"
+  wg=$(find_iface)
+  echo "tunnel:     ${wg:-not up}"
+  if [ -n "$wg" ]; then
+    ip -6 -br addr show dev "$wg" 2>/dev/null || true
+    wg show "$wg" allowed-ips 2>/dev/null | awk '{ $1 = substr($1, 1, 8) "..."; print "allowed IPs:", $0 }'
+  fi
+  echo "-- rules at $PREF and $((PREF + 1))"
+  rules_at_prefs
+  echo "-- table $TABLE"
+  ip -6 route show table "$TABLE" 2>/dev/null || true
+  for h in "nat $CH_NAT" "filter $CH_FWD" "filter $CH_IN" "mangle $CH_MSS" "mangle $CH_MARK"; do
+    # shellcheck disable=SC2086 # "table chain", split on purpose
+    set -- $h
+    echo "-- $1 $2"
+    if ip6tables -w -t "$1" -S "$2" >/dev/null 2>&1; then
+      ip6tables -w -t "$1" -L "$2" -nvx | tail -n +3
+    else
+      echo "(missing)"
+    fi
+  done
+}
+
+cmd_uninstall() {
+  no_args uninstall "$@"
+  lock
+  case $DATA in */"$PROG") ;; *) die "refusing to remove $DATA" ;; esac
+  systemctl stop "$UNIT_NAME" || die "could not stop $UNIT_NAME; nothing was removed"
+  unapply
+  rm -f "${UNITS:?}/$UNIT_NAME" "${ONBOOT:?}/$ONBOOT_NAME"
+  # Remove the link only when it is ours.
+  if [ "$(readlink "$LINK" 2>/dev/null)" = "$DATA/$PROG" ]; then rm -f "$LINK"; fi
+  reload || true
+  rm -rf "${DATA:?}"
+  note "uninstalled. You can delete the UniFi block policy from the README if nothing else needs it."
+}
+
+cmd=${1:-help}
+[ $# -eq 0 ] || shift
+case $cmd in
+  install) cmd_install "$@" ;;
+  enable) cmd_enable "$@" ;;
+  disable) cmd_disable "$@" ;;
+  uninstall) cmd_uninstall "$@" ;;
+  status) cmd_status "$@" ;;
+  precheck) cmd_precheck "$@" ;;
+  apply) cmd_apply "$@" ;;
+  boot) cmd_boot "$@" ;;
+  run) cmd_run "$@" ;;
+  help | -h | --help) usage ;;
+  *) usage >&2; exit 2 ;;
+esac

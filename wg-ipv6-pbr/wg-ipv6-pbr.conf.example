@@ -1,0 +1,59 @@
+# wg-ipv6-pbr.conf
+#
+# Copy this file to /data/unifi-common-addons/wg-ipv6-pbr/wg-ipv6-pbr.conf
+# and fill in the first block. The rest has defaults that fit a standard
+# setup. This file is read as data, not run as a script: KEY="VALUE" lines
+# only. After a change, run: wg-ipv6-pbr enable
+
+# --- The tunnel -------------------------------------------------------------
+
+# The tunnel's addresses: the Address line of the [Interface] section of the
+# WireGuard config that you gave UniFi, without the /length.
+WG_ADDR4="192.0.2.2"
+WG_ADDR6="2001:db8:5000:1::2"
+
+# The tunnel's interface. Leave it empty: the addon finds the interface by
+# WG_ADDR4, also when UniFi OS numbers it differently (wgclt1, wgclt2, ...).
+WG_IFACE=""
+
+# --- What goes through the tunnel -------------------------------------------
+
+# Whole networks, by bridge: br0 is the Default network, brNN the network of
+# VLAN NN. "ip -br -4 addr | grep ^br" lists them with their addresses. List
+# the networks whose IPv4 already goes through this tunnel.
+SRC_IFACES="br20"
+
+# Single clients, by MAC address, on any network. Separate them with spaces.
+SRC_MACS=""
+
+# Only these destinations, separated by spaces, such as "2001:db8:1::/48".
+# Empty: all IPv6 of the sources above.
+DST_PREFIXES=""
+
+# --- Defaults ---------------------------------------------------------------
+
+# Routing tables that the sources may still use for anything but a default
+# route, checked before the tunnel. main covers the gateway and your other
+# networks. Add a site-to-site VPN table (see "ip -6 rule", such as
+# 001.wgsts1000) if the sources must reach the other site over IPv6.
+BYPASS_TABLES="main"
+
+# 1: translate the sources' addresses to WG_ADDR6 (the tunnel gives one
+# address). 0: no translation, when the far end routes your LAN prefix back.
+NAT66="1"
+
+# 1: let the sources' traffic into the tunnel ahead of UniFi's firewall
+# policies, and drop IPv6 that arrives from the tunnel unasked.
+FILTER="1"
+
+# 1: drop the sources' IPv6 while the tunnel is down. 0: let it out the WAN.
+KILL_SWITCH="1"
+
+# Routing table, rule priorities PREF and PREF+1, and the mark for SRC_MACS.
+# Change them only if precheck says they are in use.
+TABLE="1601"
+PREF="90"
+FWMARK="0x40000000"
+
+# Seconds between checks. A change by UniFi OS is repaired within this time.
+INTERVAL="10"

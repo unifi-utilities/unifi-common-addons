@@ -1,0 +1,54 @@
+name: wg-ipv6-pbr
+
+on:
+  pull_request:
+    paths:
+      - wg-ipv6-pbr/**
+      - .github/workflows/wg-ipv6-pbr.yml
+  push:
+    branches:
+      - main
+    paths:
+      - wg-ipv6-pbr/**
+      - .github/workflows/wg-ipv6-pbr.yml
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: wg-ipv6-pbr-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: tests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Off-box suite, as a normal user
+        working-directory: wg-ipv6-pbr
+        run: sh tests/run.sh
+      - name: Off-box suite, as root
+        working-directory: wg-ipv6-pbr
+        run: sudo sh tests/run.sh
+
+  shellcheck:
+    name: shellcheck
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      SHELLCHECK_IMAGE: koalaman/shellcheck:v0.12.0@sha256:58f379f5dc85dd049c9795f66706745f7cf9c8638f5149f4a5b87c0d42de4149
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: shellcheck -S warning
+        working-directory: wg-ipv6-pbr
+        run: |
+          docker run --rm -v "$PWD:/mnt:ro" "$SHELLCHECK_IMAGE" -S warning -s sh \
+            wg-ipv6-pbr on_boot.d/*.sh tests/*.sh

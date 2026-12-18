@@ -81,6 +81,10 @@ Runs [SoundCork](https://github.com/deborahgu/soundcork) on a UniFi OS gateway f
 
 Miscellaneous scripts to help with Tailscale and UniFi integration from [tailscale-unifi](https://github.com/SierraSoftworks/tailscale-unifi)
 
+### [wg-ipv6-pbr](wg-ipv6-pbr)
+
+Sends the IPv6 traffic of chosen networks or clients through a WireGuard VPN Client. UniFi OS sends only their IPv4 through it, so without this addon their IPv6 goes out the WAN with your real address. Includes NAT66, a kill switch, and repair after UniFi OS provisions.
+
 ## Missing something?
 
 > [!TIP]
