@@ -5,6 +5,8 @@
 
 set -e
 
+script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+
 container_name="debian-custom"
 container_root_pasword="12345678"
 
@@ -32,6 +34,16 @@ ColorBlue(){
 }
 
 ##############################################
+# Put scripts/$1 at $2. Uses the copy next to this script, so a release installs its own
+# version. Downloads it from main when this script was downloaded on its own.
+function get_script(){
+    if [ -f "$script_dir/scripts/$1" ]; then
+        cp "$script_dir/scripts/$1" "$2"
+    else
+        curl -fsSL -o "$2" "https://raw.githubusercontent.com/unifi-utilities/unifi-common-addons/main/nspawn-container/scripts/$1"
+    fi
+}
+
 function set_variables(){
     read -p "Enter the container name [$container_name]: " container_name
     container_name=${container_name:-"debian-custom"}
@@ -172,7 +184,7 @@ EOF
 echo " Configuring the Container to use an Isolated MacVLAN Network"
 mkdir -p /data/on_boot.d
 cd /data/on_boot.d
-curl -fsSL -o 10-setup-network.sh.tmp https://raw.githubusercontent.com/unifi-utilities/unifi-common-addons/main/nspawn-container/scripts/10-setup-network.sh
+get_script 10-setup-network.sh 10-setup-network.sh.tmp
 mv -f 10-setup-network.sh.tmp 10-setup-network.sh
 chmod +x 10-setup-network.sh
 
@@ -231,7 +243,7 @@ function setup_persistence() {
 echo "Configuring Persistence Across Firmware Updates"
 mkdir -p /data/on_boot.d
 cd /data/on_boot.d
-curl -fsSL -o 02-setup-system.sh.tmp https://raw.githubusercontent.com/unifi-utilities/unifi-common-addons/main/nspawn-container/scripts/0-setup-system.sh
+get_script 0-setup-system.sh 02-setup-system.sh.tmp
 chmod +x 02-setup-system.sh.tmp
 mv -f 02-setup-system.sh.tmp 02-setup-system.sh
 }
