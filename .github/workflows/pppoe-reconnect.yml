@@ -12,6 +12,7 @@ on:
       - pppoe-reconnect/**
       - .github/workflows/pppoe-reconnect.yml
   workflow_dispatch:
+  workflow_call:
 
 permissions: {}
 

@@ -12,6 +12,7 @@ on:
       - hdhomerun-discovery/**
       - .github/workflows/hdhomerun-discovery.yml
   workflow_dispatch:
+  workflow_call:
 
 permissions: {}
 

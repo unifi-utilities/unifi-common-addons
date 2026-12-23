@@ -45,7 +45,8 @@ vi /data/att-pon-ipv6/att-pon-ipv6.conf
 
 # 3. Pull down the boot execution script
 cd /data/on_boot.d
-curl -LO https://raw.githubusercontent.com/unifi-utilities/unifi-common-addons/HEAD/att-pon-ipv6/att-pon-ipv6.sh
+curl -fsSL https://github.com/unifi-utilities/unifi-common-addons/releases/latest/download/unifi-common-addons.tar.gz \
+  | tar -xz --strip-components=2 unifi-common-addons/att-pon-ipv6/att-pon-ipv6.sh
 chmod +x att-pon-ipv6.sh
 
 # 4. Run immediately to change without a reboot
