@@ -12,6 +12,7 @@ on:
       - wg-ipv6-pbr/**
       - .github/workflows/wg-ipv6-pbr.yml
   workflow_dispatch:
+  workflow_call:
 
 permissions: {}
 

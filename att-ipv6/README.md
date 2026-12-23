@@ -32,9 +32,9 @@ Download the complete addon directory to the gateway:
 ```sh
 workdir="$(mktemp -d)"
 curl -fsSL \
-  https://github.com/unifi-utilities/unifi-common-addons/archive/refs/heads/main.tar.gz \
+  https://github.com/unifi-utilities/unifi-common-addons/releases/latest/download/unifi-common-addons.tar.gz \
   | tar -xz -C "$workdir"
-cd "$workdir/unifi-common-addons-main/att-ipv6"
+cd "$workdir/unifi-common-addons/att-ipv6"
 ```
 
 Copy the downloaded Integration API key into this directory as

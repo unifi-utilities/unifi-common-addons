@@ -12,6 +12,7 @@ on:
       - att-wpa-supplicant/**
       - .github/workflows/att-wpa-supplicant.yml
   workflow_dispatch:
+  workflow_call:
 
 permissions: {}
 

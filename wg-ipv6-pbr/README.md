@@ -69,8 +69,8 @@ WAN, with your real address. This add-on closes that gap.
    ```sh
    ssh root@<gateway-ip>
    cd /tmp
-   curl -fsSL https://github.com/unifi-utilities/unifi-common-addons/archive/refs/heads/main.tar.gz \
-     | tar -xz --strip-components=1 unifi-common-addons-main/wg-ipv6-pbr
+   curl -fsSL https://github.com/unifi-utilities/unifi-common-addons/releases/latest/download/unifi-common-addons.tar.gz \
+     | tar -xz --strip-components=1 unifi-common-addons/wg-ipv6-pbr
    ```
 
 3. **Install it.** This copies the addon to `/data` and starts nothing:

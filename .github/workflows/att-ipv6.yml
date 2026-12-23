@@ -12,6 +12,7 @@ on:
       - att-ipv6/**
       - .github/workflows/att-ipv6.yml
   workflow_dispatch:
+  workflow_call:
 
 permissions: {}
 

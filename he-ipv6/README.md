@@ -22,8 +22,8 @@ The script is intentionally runtime-based. It does not edit `/data/udapi-config/
 
 ```sh
 cd /data/on_boot.d
-curl -LO https://raw.githubusercontent.com/unifi-utilities/unifi-common-addons/refs/heads/main/he-ipv6/20-he-ipv6.sh
-curl -Lo he-ipv6.conf.example https://raw.githubusercontent.com/unifi-utilities/unifi-common-addons/refs/heads/main/he-ipv6/he-ipv6.conf.example
+curl -fsSL https://github.com/unifi-utilities/unifi-common-addons/releases/latest/download/unifi-common-addons.tar.gz \
+  | tar -xz --strip-components=2 unifi-common-addons/he-ipv6/20-he-ipv6.sh unifi-common-addons/he-ipv6/he-ipv6.conf.example
 cp he-ipv6.conf.example he-ipv6.conf
 chmod +x 20-he-ipv6.sh
 vi he-ipv6.conf

@@ -33,7 +33,7 @@ If you are unsure whether something is in scope, open an issue and ask before wr
 5. **Don't change user-facing behavior silently.** If a change makes a previously working setup stop, behave differently, or need new steps, say so plainly in the PR description and in the addon's README.
 6. **Link an issue.** Reference the issue the PR fixes (`Fixes #123`). A new addon always needs an agreed issue first.
 7. **Use conventional commit titles** with the addon as the scope, such as `fix(ra-deprecate): ...`, `feat(pppoe-reconnect): ...`, `test(hdhomerun-discovery): ...`, `docs(nspawn-container): ...`, `ci: ...`.
-8. **Don't add a CHANGELOG.** Release notes are generated from PR titles (`.github/release.yml`), so write a clear PR title.
+8. **Don't add a CHANGELOG or bump a version.** Maintainers publish releases with the Release workflow, and release notes are generated from PR titles (`.github/release.yml`), so write a clear PR title.
 
 ## Addon layout
 
@@ -42,7 +42,7 @@ Existing addons keep the paths their users already have. Don't move them. New ad
 - Everything for the addon lives in its own top-level folder, named after the addon.
 - On the gateway it installs to `/data/unifi-common-addons/<addon>/`.
 - Its boot entry is `/data/on_boot.d/NN-<addon>.sh`. Pick a number that fits its place in the boot order and doesn't clash with the other addons.
-- It has a `README.md` covering what it does, what's needed, setup, how to check it works, what to do when something goes wrong, updating, what happens after a firmware update, and removal.
+- It has a `README.md` covering what it does, what's needed, setup, how to check it works, what to do when something goes wrong, updating, what happens after a firmware update, and removal. Its download commands use the latest release, not `main`.
 - It has a `tests/` folder that runs off the gateway.
 - It is added to the list in the top-level `README.md`.
 
@@ -81,7 +81,7 @@ These scripts run as root on the device that connects the user to the internet.
 - Tests run off the gateway, with stubs for `systemctl`, `ip`, and similar tools, against a temporary root. They must never touch the real system paths of the machine running them.
 - Add or update a test for any behavior you change. Test the production script, not a copy.
 - Don't change existing assertions to make them pass. If a test fails, fix the code or explain in the PR why the expected behavior changed.
-- Some addons have a workflow in `.github/workflows/` that runs their tests and ShellCheck on PRs. A new addon with tests may add one in the same shape (path filters for its own folder, `permissions: {}`, actions pinned to a commit SHA). Say so in the issue.
+- Some addons have a workflow in `.github/workflows/` that runs their tests and ShellCheck on PRs. A new addon with tests may add one in the same shape (path filters for its own folder, `permissions: {}`, actions pinned to a commit SHA, a `workflow_call` trigger, and a job in `release.yml` that calls it). Say so in the issue.
 
 ## Being honest about testing
 

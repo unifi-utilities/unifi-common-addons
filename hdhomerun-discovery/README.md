@@ -93,8 +93,8 @@ to the tuner directly.
 
    ```sh
    cd /tmp
-   curl -fsSL https://github.com/unifi-utilities/unifi-common-addons/archive/refs/heads/main.tar.gz \
-     | tar -xz --strip-components=1 unifi-common-addons-main/hdhomerun-discovery
+   curl -fsSL https://github.com/unifi-utilities/unifi-common-addons/releases/latest/download/unifi-common-addons.tar.gz \
+     | tar -xz --strip-components=1 unifi-common-addons/hdhomerun-discovery
    ```
 
 4. **Start the setup.** In that SSH session, run:

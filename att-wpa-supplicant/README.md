@@ -99,8 +99,8 @@ chose yourself can still show a serial, so read the output before you post it.
 
    ```sh
    cd /tmp
-   curl -fsSL https://github.com/unifi-utilities/unifi-common-addons/archive/refs/heads/main.tar.gz \
-     | tar -xz --strip-components=1 unifi-common-addons-main/att-wpa-supplicant
+   curl -fsSL https://github.com/unifi-utilities/unifi-common-addons/releases/latest/download/unifi-common-addons.tar.gz \
+     | tar -xz --strip-components=1 unifi-common-addons/att-wpa-supplicant
    ```
 
 3. **Start setup.** In that SSH session, run:
@@ -497,8 +497,8 @@ not need to be arm64.
 1. On your computer, download the addon:
 
    ```sh
-   curl -fsSL https://github.com/unifi-utilities/unifi-common-addons/archive/refs/heads/main.tar.gz \
-     | tar -xz --strip-components=1 unifi-common-addons-main/att-wpa-supplicant
+   curl -fsSL https://github.com/unifi-utilities/unifi-common-addons/releases/latest/download/unifi-common-addons.tar.gz \
+     | tar -xz --strip-components=1 unifi-common-addons/att-wpa-supplicant
    cd att-wpa-supplicant
    ```
 

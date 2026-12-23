@@ -12,6 +12,7 @@ on:
       - aftertouch-player/**
       - .github/workflows/aftertouch-player.yml
   workflow_dispatch:
+  workflow_call:
 
 permissions: {}
 

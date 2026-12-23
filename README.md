@@ -11,6 +11,18 @@ A collection of addons to enhance the capabilities of your UniFi products.
 
 <https://github.com/unifi-utilities/unifi-common>
 
+## Download
+
+Each addon's README has its own setup steps. To download an addon from the [latest release](https://github.com/unifi-utilities/unifi-common-addons/releases/latest), run this on the gateway, with the addon's folder name in place of `<addon>`:
+
+```sh
+cd /tmp
+curl -fsSL https://github.com/unifi-utilities/unifi-common-addons/releases/latest/download/unifi-common-addons.tar.gz \
+  | tar -xz --strip-components=1 unifi-common-addons/<addon>
+```
+
+To use a specific version, for example to go back to an older one, replace `releases/latest/download` with `releases/download/<version>`, such as `releases/download/v1.0.0`. This works in the addon READMEs too.
+
 ## Addons
 
 ### [aftertouch-player](aftertouch-player)

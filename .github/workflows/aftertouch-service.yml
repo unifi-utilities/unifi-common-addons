@@ -12,6 +12,7 @@ on:
       - aftertouch-service/**
       - .github/workflows/aftertouch-service.yml
   workflow_dispatch:
+  workflow_call:
 
 permissions: {}
 

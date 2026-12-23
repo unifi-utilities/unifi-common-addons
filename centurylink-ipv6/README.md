@@ -57,9 +57,11 @@ This generates a configuration in `/data/on_boot.d/`. The files can be edited di
 
 ```sh
 cd /data/on_boot.d
-curl -LO https://raw.githubusercontent.com/unifi-utilities/unifi-common-addons/refs/heads/main/centurylink-ipv6/20-centurylink-6rd.sh
-curl -LO https://raw.githubusercontent.com/unifi-utilities/unifi-common-addons/refs/heads/main/centurylink-ipv6/customipv6.conf
-curl -LO https://raw.githubusercontent.com/unifi-utilities/unifi-common-addons/refs/heads/main/centurylink-ipv6/25-customipv6.sh
+curl -fsSL https://github.com/unifi-utilities/unifi-common-addons/releases/latest/download/unifi-common-addons.tar.gz \
+  | tar -xz --strip-components=2 \
+    unifi-common-addons/centurylink-ipv6/20-centurylink-6rd.sh \
+    unifi-common-addons/centurylink-ipv6/customipv6.conf \
+    unifi-common-addons/centurylink-ipv6/25-customipv6.sh
 chmod +x 20-centurylink-6rd.sh 25-customipv6.sh
 ./20-centurylink-6rd.sh
 ./25-customipv6.sh

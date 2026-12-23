@@ -12,6 +12,7 @@ on:
       - ra-deprecate/**
       - .github/workflows/ra-deprecate.yml
   workflow_dispatch:
+  workflow_call:
 
 permissions: {}
 
