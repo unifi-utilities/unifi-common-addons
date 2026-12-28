@@ -4,16 +4,20 @@ After=network-online.target att-ipv6-acquire.service
 Wants=network-online.target
 
 [Service]
-Type=oneshot
-TimeoutStartSec=infinity
-ExecStart=/data/att-ipv6/att-ipv6 watchdog
+Type=simple
+ExecStart=/data/att-ipv6/att-ipv6-watchdog
+Restart=on-failure
+RestartSec=60s
+# Let an in-progress repair finish before the supervisor exits.
+KillMode=mixed
+TimeoutStopSec=infinity
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
 NoNewPrivileges=true
 ReadWritePaths=/run/att-ipv6 /data/att-ipv6/state
-ReadOnlyPaths=/data/att-ipv6/config.json /data/att-ipv6/integration-api.key
-ReadOnlyPaths=/etc/resolv.conf
+# Bind directories so atomic file replacements remain visible to fresh checks.
+ReadOnlyPaths=/etc
 ReadOnlyPaths=-/run/resolv.conf.d -/run/dnsmasq.conf.d -/run/dnsmasq.dhcp.conf.d
 ReadOnlyPaths=-/data/unifi -/data/unifi-core -/var/lib/unifi
 InaccessiblePaths=-/lib/netifd/dhcpv6.script -/etc/odhcp6c.user -/etc/odhcp6c.user.d -/usr/sbin/odhcp6c-update

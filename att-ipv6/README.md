@@ -188,8 +188,18 @@ journalctl -u att-ipv6-acquire.service
 
 ## Silent-failure watchdog
 
-The enabled `att-ipv6-watchdog.timer` checks every minute, including when the
-client remains alive in stateless mode and emits no `bound` event. Two minutes
+The enabled `att-ipv6-watchdog.timer` starts a persistent supervisor after boot
+and restarts it after a clean shutdown. The service runs a fresh
+`att-ipv6 watchdog` child, waits for it to finish, then waits one minute before
+the next check. Failed checks use the same cadence. Systemd restarts a crashed
+supervisor after one minute. Reusing the service cgroup and filesystem sandbox
+avoids accumulating short-lived cgroups on kernels that retain their memory.
+Each child reloads configuration and credentials; atomic file replacements
+remain visible within the sandbox. Stopping the service waits for an active
+check or repair to finish and prevents another check from starting.
+
+Checks continue when the client remains alive in stateless mode and emits no
+`bound` event. Two minutes
 of continuous failure permits an IPv6-only repair. The watchdog reasserts WAN
 RA handling, restarts the guarded managed client, and waits up to two minutes
 for acquisition. If it remains partial, it permits one sequential priming cycle
@@ -213,19 +223,13 @@ For the default path, stop new checks and wait for any running repair to finish:
 
 ```sh
 systemctl stop att-ipv6-watchdog.timer
-case "$(systemctl show -p ActiveState --value att-ipv6-watchdog.service)" in
-  inactive|failed)
-    rm -f -- /data/att-ipv6/state/watchdog.json
-    systemctl start att-ipv6-watchdog.timer
-    ;;
-  *)
-    echo 'Wait for the watchdog repair to finish, then run these commands again.'
-    ;;
-esac
+systemctl stop att-ipv6-watchdog.service
+rm -f -- /data/att-ipv6/state/watchdog.json
+systemctl start att-ipv6-watchdog.timer
 ```
 
-If `watchdog_path` is customized, use the path named in the error. Do not stop
-a running repair to reset its history.
+If `watchdog_path` is customized, use the path named in the error. Wait for the
+service stop to complete before removing the file.
 
 The optional `probe_targets` array accepts IPv6 addresses, not hostnames. When
 set, each configured LAN gateway address probes these targets; at least one
@@ -241,8 +245,8 @@ Recovery and reconciliation share an operation lock. Recovery waits up to
 30 seconds for a competing writer, then reports busy; the watchdog provides
 another opportunity to repair persistent failures. Reconciliation skips a busy
 lock and retries on its timer. The watchdog has an additional lock covering
-observation waits. Its service has no overall start timeout, so systemd cannot
-kill it while priming has stopped the full client. Individual primer waits are
+observation waits. Its service has no overall stop timeout, so a graceful stop
+cannot kill it while priming has stopped the full client. Individual primer waits are
 bounded, and cleanup always attempts to restart the guarded full client.
 Neither repair nor health
 checks modify DNS, resolver files, firewall policy, or IPv4 configuration.

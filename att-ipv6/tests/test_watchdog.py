@@ -460,7 +460,9 @@ class WatchdogTests(unittest.TestCase):
 
   def test_watchdog_service_cannot_kill_a_priming_cycle(self):
     unit = (PROGRAM.parent / "systemd/att-ipv6-watchdog.service").read_text()
-    assert "TimeoutStartSec=infinity" in unit
+    assert "Type=simple" in unit
+    assert "KillMode=mixed" in unit
+    assert "TimeoutStopSec=infinity" in unit
 
 
 class RecoveryTests(unittest.TestCase):

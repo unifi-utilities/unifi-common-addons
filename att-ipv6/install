@@ -198,6 +198,7 @@ class Installer:
             directory.mkdir(parents=True, exist_ok=True, mode=0o755)
         _copy(self.source_dir / "att-ipv6", self.root / "att-ipv6", 0o755)
         _copy(self.source_dir / "att-ipv6-hook", self.root / "att-ipv6-hook", 0o755)
+        _copy(self.source_dir / "att-ipv6-watchdog", self.root / "att-ipv6-watchdog", 0o755)
         installed_config_path = self.root / "config.json"
         if activate:
             _atomic_write_config(installed_config_path, installed_config)
@@ -240,6 +241,7 @@ class Installer:
         if active:
             marker.touch(mode=0o644, exist_ok=True)
             self._run([str(self.on_boot_dir / "11-att-ipv6-native.sh")])
+            self._run(["systemctl", "try-restart", "att-ipv6-watchdog.service"])
             return "installed and started"
         marker.unlink(missing_ok=True)
         # Deactivation must also stop units enabled by an earlier activation;
