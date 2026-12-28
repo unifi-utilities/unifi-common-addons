@@ -100,6 +100,6 @@ Sends the IPv6 traffic of chosen networks or clients through a WireGuard VPN Cli
 ## Missing something?
 
 > [!TIP]
-> We have moved the old add-ons to a new repository to make them easier to maintain and add new ones. If you have an addon that you would like to see added, please open an issue or submit a pull request.
+> We have moved the old add-ons to a new repository to make them easier to maintain and add new ones. If you have an addon that you would like to see added, please open an issue first so we can agree on it.
 
 <https://github.com/unifi-utilities/unifios-utilities-archived>
