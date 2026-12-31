@@ -1,0 +1,33 @@
+#!/usr/bin/env python3
+"""Reuse one service cgroup while running fresh watchdog checks."""
+
+from pathlib import Path
+import subprocess
+import sys
+import signal
+import time
+
+
+def supervise() -> None:
+  stopping = False
+
+  def stop(_signum, _frame):
+    nonlocal stopping
+    stopping = True
+
+  for signum in (signal.SIGTERM, signal.SIGINT):
+    signal.signal(signum, stop)
+  command = [sys.executable, str(Path(__file__).resolve().with_name("att-ipv6")), "watchdog"]
+  while not stopping:
+    # Keep failures on the normal cadence; each child reloads runtime inputs.
+    subprocess.run(command, check=False)
+    deadline = time.monotonic() + 60
+    while not stopping:
+      remaining = deadline - time.monotonic()
+      if remaining <= 0:
+        break
+      time.sleep(min(remaining, 1))
+
+
+if __name__ == "__main__":
+  supervise()

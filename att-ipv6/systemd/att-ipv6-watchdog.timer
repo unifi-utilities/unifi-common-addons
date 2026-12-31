@@ -1,5 +1,5 @@
 [Unit]
-Description=Check delegated IPv6 health every minute
+Description=Start the persistent IPv6 watchdog after boot or service shutdown
 
 [Timer]
 OnBootSec=1min
