@@ -94,7 +94,7 @@ test_ip_connectivity 6
 # 2. Idempotent IPv4 Allocation
 CLEAN_IP4="${WAN_LOCAL_IP4%%/*}"
 
-if ip addr show dev "$WAN_IFACE" 2>/dev/null | grep -q -w "$CLEAN_IP4"; then
+if ip addr show dev "$WAN_IFACE" 2>/dev/null | grep -w "$CLEAN_IP4" >/dev/null; then
     log "IPv4 address '$CLEAN_IP4' is already assigned to '$WAN_IFACE'."
 else
     log "Assigning IPv4 address '$WAN_LOCAL_IP4' to '$WAN_IFACE'..."
@@ -109,7 +109,7 @@ fi
 # 3. Idempotent IPv6 Allocation
 CLEAN_IP6="${WAN_GLOBAL_IP6%%/*}"
 
-if ip addr show dev "$WAN_IFACE" 2>/dev/null | grep -q -w "$CLEAN_IP6"; then
+if ip addr show dev "$WAN_IFACE" 2>/dev/null | grep -w "$CLEAN_IP6" >/dev/null; then
     log "IPv6 address '$CLEAN_IP6' is already assigned to '$WAN_IFACE'."
 else
     log "Assigning IPv6 address '$WAN_GLOBAL_IP6' to '$WAN_IFACE'..."
